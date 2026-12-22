@@ -35,5 +35,5 @@ Yerel sitede önce siteyi durdur.
 ## E-posta
 
 Mailler `mail/Kod.gs` dosyasındaki Google Apps Script üzerinden gider. Sunucuda `MAIL_URL` (script'in web adresi),
-`MAIL_KEY` (script'teki `KEY` özelliğiyle aynı gizli değer) ve `SITE_URL` tanımlı olmalı.
+`MAIL_KEY` (gizli değer; script'te yalnızca SHA-256 özeti durur) ve `SITE_URL` tanımlı olmalı.
 `MAIL_URL` yoksa site çalışır ama mail gönderilmez.
