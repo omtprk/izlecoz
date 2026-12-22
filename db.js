@@ -86,6 +86,11 @@ const SCHEMA = [
     user_id uuid not null references users on delete cascade, added timestamptz not null default now(), primary key(class_id, user_id))`,
   `create table if not exists assignments(id uuid primary key default gen_random_uuid(), class_id uuid not null references classes on delete cascade,
     activity_id text not null references activities on delete cascade, due timestamptz, created timestamptz not null default now(), unique(class_id, activity_id))`,
+  // teacher_status: '' (öğretmen değil), pending, approved, rejected
+  `alter table users add column if not exists teacher_status text not null default '',
+    add column if not exists school text not null default '', add column if not exists branch text not null default '',
+    add column if not exists teacher_note text not null default '', add column if not exists applied timestamptz`,
+  `update users set teacher_status='pending' where role='teacher' and teacher_status=''`,
   `create index if not exists members_user on class_members(user_id)`,
   `create index if not exists assignments_activity on assignments(activity_id)`,
   `create index if not exists users_name on users(name_key)`,

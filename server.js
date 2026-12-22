@@ -57,6 +57,30 @@ async function sendVerify(u, first) {
   return mail(u.email, first ? "İzleçöz'e hoş geldin" : "E-postanı doğrula", `Merhaba ${u.name},\n${first ? `Hesabın hazır. ${u.role === "student" ? "Keşfet sayfasındaki etkinlikleri çözebilir, sınıf kodunla ödevlerine ulaşabilirsin." : "Hemen bir video seçip ilk etkinliğini kurabilirsin."}\n` : ""}E-postanın sana ait olduğunu doğrulamak için düğmeye bas. Bağlantı 48 saat geçerli.\nBu hesabı sen açmadıysan bu maili yok sayabilirsin.`, "/dogrula/" + t, "E-postamı doğrula");
 }
 
+/* ---------- öğretmen onayı ---------- */
+// Okul adresi (…k12.tr) maili doğrulayınca kendiliğinden onaylanır, diğerleri yöneticiye düşer.
+const isSchool = email => /@([a-z0-9-]+\.)+k12\.tr$/.test(email);
+async function reviewTeacher(id) {
+  const u = await one("select id,name,email,school,branch from users where id=$1 and role='teacher' and teacher_status='pending' and verified", [id]);
+  if (!u) return;
+  if (isSchool(u.email) || u.email === ADMIN) return setTeacher(u, true);
+  const admin = ADMIN && (await one("select id,email from users where email=$1", [ADMIN]));
+  if (!admin) return;
+  await notify(admin.id, `Öğretmen başvurusu: ${u.name} (${u.school}, ${u.branch})`, "/yonetim");
+  await mail(admin.email, "İzleçöz: öğretmen başvurusu", `${u.name} öğretmen hesabı için onay bekliyor.\nOkul: ${u.school}\nBranş: ${u.branch}\nE-posta: ${u.email}`, "/yonetim", "Başvuruyu aç", 80);
+}
+async function setTeacher(u, ok, reason = "") {
+  await q("update users set teacher_status=$1,teacher_note=$2 where id=$3", [ok ? "approved" : "rejected", reason, u.id]);
+  const text = ok ? "Öğretmen hesabın onaylandı. Artık sınıf kurup ödev verebilirsin." : "Öğretmen hesabın onaylanmadı." + (reason ? " Sebep: " + reason : "");
+  await notify(u.id, text, ok ? "/siniflarim" : "/hesap");
+  await mail(u.email, ok ? "Öğretmen hesabın onaylandı" : "Öğretmen başvurun hakkında", `Merhaba ${u.name},\n${text}`, ok ? "/siniflarim" : "/hesap", ok ? "Sınıf kur" : "Hesabıma git", 80);
+}
+function schoolInfo(b) {
+  const school = str(b.school, 120), branch = str(b.branch, 60);
+  if (!school || !branch) fail(400, "Okulunu ve branşını yaz.");
+  return [school, branch];
+}
+
 /* ---------- etkinlik verisi ---------- */
 function cleanQuestion(x) {
   x = x && typeof x === "object" ? x : {};
@@ -125,8 +149,10 @@ const tokenOf = req => /^Bearer ([\w-]{20,100})$/.exec(req.headers.authorization
 async function userOf(req) {
   const t = tokenOf(req);
   if (!t) return null;
-  const u = await one("select u.id,u.name,u.email,u.verified,u.notify_mail,u.role from sessions s join users u on u.id=s.user_id where s.token=$1 and s.expires>now()", [sha(t)]);
-  return u ? { ...u, admin: !!ADMIN && u.email === ADMIN } : null;
+  const u = await one("select u.id,u.name,u.email,u.verified,u.notify_mail,u.role,u.teacher_status,u.teacher_note,u.school,u.branch from sessions s join users u on u.id=s.user_id where s.token=$1 and s.expires>now()", [sha(t)]);
+  if (!u) return null;
+  const admin = !!ADMIN && u.email === ADMIN;
+  return { ...u, admin, approved: u.role === "teacher" && (admin || u.teacher_status === "approved"), auto: isSchool(u.email) };
 }
 async function openSession(id) {
   const t = randomBytes(32).toString("base64url");
@@ -147,9 +173,12 @@ function missed(email) {
 const password = v => { if (typeof v !== "string" || v.length < 8 || v.length > 200) fail(400, "Şifre en az 8 karakter olmalı."); return v; };
 const mustUser = u => u || fail(401, "Önce giriş yapmalısın.");
 const mustCreator = u => (mustUser(u).role === "student" ? fail(403, "Öğrenci hesabıyla etkinlik oluşturulamaz.") : u);
-const mustTeacher = u => (mustUser(u).role === "teacher" ? u : fail(403, "Sınıflar yalnızca öğretmen hesapları için."));
+const mustTeacher = u => {
+  if (mustUser(u).role !== "teacher") fail(403, "Sınıflar yalnızca öğretmen hesapları için.");
+  return u.approved ? u : fail(403, "Öğretmen hesabın henüz onaylanmadı.");
+};
 const assigned = (activity, user) => one("select 1 as x from assignments s join class_members m on m.class_id=s.class_id where s.activity_id=$1 and m.user_id=$2", [activity, user]);
-const getActivity = async id => (await one("select a.*, u.name as owner_name from activities a join users u on u.id=a.owner where a.id=$1", [id])) || fail(404, "Etkinlik bulunamadı.");
+const getActivity = async id => (await one("select a.*, u.name as owner_name, (u.role='teacher' and u.teacher_status='approved') as owner_ok from activities a join users u on u.id=a.owner where a.id=$1", [id])) || fail(404, "Etkinlik bulunamadı.");
 async function mine(id, u) { mustUser(u); const a = await getActivity(id); if (a.owner !== u.id) fail(403, "Bu etkinlik sana ait değil."); return a; }
 async function visible(id, u) { const a = await getActivity(id); if (a.visibility === "draft" && a.owner !== u?.id) fail(404, "Etkinlik bulunamadı.");
   if (a.owner === u?.id || a.visibility === "public" || u?.admin) return a;
@@ -178,10 +207,11 @@ on("POST", "/api/signup", async ({ b }) => {
   if (!name) fail(400, "Adını yaz.");
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) fail(400, "Geçerli bir e-posta yaz.");
   if (!ROLES.includes(b.role)) fail(400, "Hesap türünü seç: öğrenci, öğretmen ya da bireysel.");
+  const [school, branch] = b.role === "teacher" ? schoolInfo(b) : ["", ""];
   const pass = await hashPassword(password(b.password));
-  const u = await one("insert into users(name,email,pass,role,name_key) values($1,$2,$3,$4,$5) on conflict do nothing returning id", [name, email, pass, b.role, norm(name)]);
+  const u = await one("insert into users(name,email,pass,role,name_key,school,branch,teacher_status,applied) values($1,$2,$3,$4,$5,$6,$7,$8,case when $4='teacher' then now() end) on conflict do nothing returning id", [name, email, pass, b.role, norm(name), school, branch, b.role === "teacher" ? "pending" : ""]);
   if (!u) fail(409, "Bu e-postayla zaten bir hesap var.");
-  await notify(u.id, ...{ student: ["Hoş geldin! Öğretmenin sınıf kodu verdiyse Ödevlerim sayfasından katıl.", "/odevlerim"], teacher: ["Hoş geldin! Sınıflarım sayfasından ilk sınıfını kurabilirsin.", "/siniflarim"], personal: ["Hoş geldin! İlk etkinliğini kurmak için Etkinliklerim sayfasından başla.", "/etkinliklerim"] }[b.role]);
+  await notify(u.id, ...{ student: ["Hoş geldin! Öğretmenin sınıf kodu verdiyse Ödevlerim sayfasından katıl.", "/odevlerim"], teacher: ["Hoş geldin! Öğretmen hesabının onayı için önce e-postanı doğrula.", "/siniflarim"], personal: ["Hoş geldin! İlk etkinliğini kurmak için Etkinliklerim sayfasından başla.", "/etkinliklerim"] }[b.role]);
   await sendVerify({ id: u.id, name, email, role: b.role }, true);
   return openSession(u.id);
 });
@@ -221,10 +251,11 @@ on("POST", "/api/reset", async ({ b }) => {
   await q("delete from sessions where user_id=$1", [id]);
   await q("delete from tokens where user_id=$1 and kind='reset'", [id]);
   fails.delete(u.email);
+  await reviewTeacher(id);
   await notify(id, "Şifren yenilendi. Bunu sen yapmadıysan hemen şifreni tekrar değiştir.", "/hesap");
   return openSession(id);
 });
-on("POST", "/api/verify", async ({ b }) => { await q("update users set verified=true where id=$1", [await useToken(b.token, "verify")]); return {}; });
+on("POST", "/api/verify", async ({ b }) => { await q("update users set verified=true where id=$1", [(b.id = await useToken(b.token, "verify"))]); await reviewTeacher(b.id); return {}; });
 on("POST", "/api/resend", async ({ u }) => {
   mustUser(u);
   if (u.verified) fail(400, "E-postan zaten doğrulanmış.");
@@ -265,21 +296,34 @@ on("GET", "/api/admin", async ({ u }) => {
   return { counts: await one("select (select count(*)::int from users) as users,(select count(*)::int from activities) as activities,(select count(*)::int from attempts where finished is not null) as attempts,(select coalesce(sum(size),0)::float8 from videos) as bytes,(select count(*)::int from mails where created>now()-interval '1 day') as mails"),
     messages: await q("select m.id,m.name,m.email,m.text,m.done,m.created,m.activity_id,a.title from messages m left join activities a on a.id=m.activity_id order by m.done,m.created desc limit 100"),
     activities: await q("select a.id,a.title,a.visibility,a.created,u.name as owner_name from activities a join users u on u.id=a.owner where a.visibility<>'draft' order by a.created desc limit 50"),
-    users: await q("select id,name,email,role,created from users order by created desc limit 200") };
+    users: await q("select id,name,email,role,teacher_status,created from users order by created desc limit 200"),
+    teachers: await q("select id,name,email,school,branch,verified,applied from users where role='teacher' and teacher_status='pending' and email<>$1 order by verified desc,applied limit 100", [ADMIN]) };
 });
 on("POST", "/api/admin/users/:id", async ({ u, b, id }) => {
   mustAdmin(u);
   if (!UUID.test(id) || !ROLES.includes(b.role)) fail(400, "Geçersiz hesap türü.");
   if (b.role !== "teacher" && (await one("select 1 as x from classes where teacher=$1", [id]))) fail(400, "Bu öğretmenin sınıfları var. Önce onları silmesi gerekir.");
   if (b.role !== "student") await q("delete from class_members where user_id=$1", [id]);
-  await q("update users set role=$1 where id=$2", [b.role, id]);
+  await q("update users set role=$1,teacher_status=$3 where id=$2", [b.role, id, b.role === "teacher" ? "approved" : ""]);
+  return {};
+});
+on("POST", "/api/admin/teachers/:id", async ({ u, b, id }) => {
+  mustAdmin(u);
+  const t = UUID.test(id) && (await one("select id,name,email,verified from users where id=$1 and role='teacher'", [id]));
+  if (!t || t.id === u.id) fail(404, "Öğretmen bulunamadı.");
+  await setTeacher(t, b.ok === true, str(b.reason, 300));
   return {};
 });
 on("POST", "/api/role", async ({ u, b }) => {
   mustUser(u);
   if (u.role === "student" || !["teacher", "personal"].includes(b.role)) fail(403, "Öğrenci hesabının türünü yalnızca yönetici değiştirebilir.");
   if (b.role === "personal" && (await one("select 1 as x from classes where teacher=$1", [u.id]))) fail(400, "Önce sınıflarını silmelisin.");
-  await q("update users set role=$1 where id=$2", [b.role, u.id]);
+  if (b.role === "personal") { await q("update users set role='personal',teacher_status='' where id=$1", [u.id]); return {}; }
+  if (u.role === "teacher" && u.teacher_status !== "rejected") fail(400, "Başvurun zaten alındı.");
+  const [school, branch] = schoolInfo(b);
+  const row = await one("update users set role='teacher',teacher_status='pending',teacher_note='',school=$2,branch=$3,applied=now() where id=$1 and (applied is null or applied<now()-interval '1 day') returning id", [u.id, school, branch]);
+  if (!row) fail(429, "Günde bir kez başvurabilirsin. Yarın tekrar dene.");
+  if (u.admin) await setTeacher(u, true); else await reviewTeacher(u.id);
   return {};
 });
 
@@ -378,7 +422,7 @@ on("POST", "/api/delete-account", async ({ u, b }) => {
   return {};
 });
 
-const CARD = "a.category,a.id,a.title,a.description,a.video_type,a.video_ref,a.visibility,a.updated,jsonb_array_length(a.questions) as question_count,u.name as owner_name";
+const CARD = "a.category,a.id,a.title,a.description,a.video_type,a.video_ref,a.visibility,a.updated,jsonb_array_length(a.questions) as question_count,u.name as owner_name,(u.role='teacher' and u.teacher_status='approved') as owner_ok";
 on("GET", "/api/explore", ({ u }) => q(`select ${CARD},(select count(*)::int from attempts t where t.activity_id=a.id and finished is not null) as attempt_count,
   exists(select 1 from favorites f where f.activity_id=a.id and f.user_id=$1::uuid) as fav
   from activities a join users u on u.id=a.owner where visibility='public' order by a.updated desc limit 300`, [u?.id || null]));
@@ -394,7 +438,7 @@ on("POST", "/api/activities", async ({ u, b }) => {
 });
 on("GET", "/api/activities/:id", async ({ u, id }) => {
   const a = await visible(id, u), owner = a.owner === u?.id;
-  return { id: a.id, title: a.title, description: a.description, category: a.category, owner_name: a.owner_name, video_type: a.video_type, video_ref: a.video_ref, visibility: a.visibility,
+  return { id: a.id, title: a.title, description: a.description, category: a.category, owner_name: a.owner_name, owner_ok: a.owner_ok, video_type: a.video_type, video_ref: a.video_ref, visibility: a.visibility,
     allow_download: a.allow_download, no_seek: a.no_seek, question_count: a.questions.length, owner, admin: !!u?.admin, questions: owner ? a.questions : undefined };
 });
 on("PUT", "/api/activities/:id", async ({ u, b, id }) => {
@@ -538,6 +582,8 @@ on("GET", "/video/:id", async ({ req, res, u, id, url }) => {
   }
   res.end();
 });
+
+if (ADMIN) await q("update users set teacher_status='approved' where email=$1 and role='teacher'", [ADMIN]);
 
 /* ---------- sunucu ---------- */
 const FILES = { "/": ["index.html", "text/html"], "/app.js": ["app.js", "text/javascript"], "/style.css": ["style.css", "text/css"], "/ornek-karagoz.json": ["ornek-karagoz.json", "application/json"] };
