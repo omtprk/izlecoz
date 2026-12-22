@@ -1,6 +1,11 @@
 /* ---------- temel ---------- */
 const $ = id => document.getElementById(id);
 const app = $("app");
+const API = location.hostname.endsWith("github.io") ? "@@API@@" : ""; // canlı sitede sunucu adresi
+let token = null;
+try { token = localStorage.getItem("durak"); } catch {}
+function setToken(t) { token = t; try { t ? localStorage.setItem("durak", t) : localStorage.removeItem("durak"); } catch {} }
+const auth_ = () => (token ? { Authorization: "Bearer " + token } : {});
 let me = null, maxMb = 60, leave = null, dirty = false, view = 0;
 
 function h(tag, props, ...kids) {
@@ -16,12 +21,20 @@ function h(tag, props, ...kids) {
 }
 async function api(method, path, body) {
   let r;
-  try { r = await fetch("/api" + path, { method, headers: body ? { "Content-Type": "application/json" } : {}, body: body && JSON.stringify(body) }); }
+  try { r = await fetch(API + "/api" + path, { method, headers: { ...auth_(), ...(body ? { "Content-Type": "application/json" } : {}) }, body: body && JSON.stringify(body) }); }
   catch { throw new Error("Sunucuya ulaşılamadı. Bağlantını kontrol et."); }
   const d = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(d.error || "Bir hata oldu.");
   return d;
 }
+async function save(path) {
+  const r = await fetch(API + path, { headers: auth_() });
+  if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || "İndirilemedi.");
+  const name = /filename\*=UTF-8''(.+)$/.exec(r.headers.get("Content-Disposition") || "")?.[1], url = URL.createObjectURL(await r.blob());
+  const a = h("a", { href: url, download: name ? decodeURIComponent(name) : "durak" });
+  document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+const saver = (path, text, cls = "") => h("button", { type: "button", className: cls, onclick: run(() => save(path)) }, text);
 let toastTimer;
 function toast(t) { $("toast").textContent = t; $("toast").className = "on"; clearTimeout(toastTimer); toastTimer = setTimeout(() => ($("toast").className = ""), 3500); }
 const run = fn => async e => { e?.preventDefault?.(); const b = e?.submitter || (e?.currentTarget?.tagName === "BUTTON" ? e.currentTarget : null); if (b) b.disabled = true; try { await fn(e); } catch (x) { toast(x.message); } finally { if (b) b.disabled = false; } };
@@ -31,7 +44,7 @@ const date = d => new Date(d).toLocaleString("tr-TR", { dateStyle: "medium", tim
 const link = (href, text, cls = "btn") => h("a", { href, className: cls }, text);
 const field = (text, input) => h("label", null, text, input);
 const check = (text, checked, set) => h("label", { className: "check" }, h("input", { type: "checkbox", checked, onchange: e => set(e.target.checked) }), h("span", null, text));
-const shareUrl = id => `${location.origin}/#/e/${id}`;
+const shareUrl = id => `${location.origin}${location.pathname}#/e/${id}`;
 async function copy(text) { try { await navigator.clipboard.writeText(text); toast("Bağlantı kopyalandı."); } catch { prompt("Bağlantıyı kopyala:", text); } }
 const VIS = { draft: "Taslak", link: "Bağlantıyla açık", public: "Herkese açık" };
 
@@ -52,7 +65,7 @@ function loadYT() {
 /* YouTube ile yüklenen dosyayı aynı arayüzde toplar */
 async function makePlayer(box, type, ref, { onEnd = () => {}, onPlay = () => {} } = {}) {
   if (type === "file") {
-    const v = h("video", { src: "/video/" + ref, controls: true, playsInline: true, preload: "metadata", controlsList: "nofullscreen nodownload", onended: onEnd, onplay: onPlay });
+    const v = h("video", { src: API + "/video/" + ref, controls: true, playsInline: true, preload: "metadata", controlsList: "nofullscreen nodownload", onended: onEnd, onplay: onPlay });
     box.replaceChildren(v);
     await new Promise((ok, no) => { v.onloadedmetadata = ok; v.onerror = () => no(new Error("video")); });
     return { time: () => v.currentTime, length: () => (isFinite(v.duration) ? v.duration : 0), play: () => v.play().catch(() => {}), pause: () => v.pause(), seek: t => (v.currentTime = t), ended: () => v.ended, playing: () => !v.paused, destroy: () => { v.pause(); v.removeAttribute("src"); v.load(); } };
@@ -101,7 +114,7 @@ function home() {
 function auth(signup) {
   const f = h("form", { className: "narrow", onsubmit: run(async () => {
     const d = Object.fromEntries(new FormData(f));
-    await api("POST", signup ? "/signup" : "/login", d);
+    setToken((await api("POST", signup ? "/signup" : "/login", d)).token);
     await whoami();
     const back = sessionStorage.getItem("back"); sessionStorage.removeItem("back");
     go(back || "/etkinliklerim");
@@ -128,7 +141,7 @@ async function mine() {
     if (!d || !Array.isArray(d.questions)) throw new Error("Bu bir Durak etkinlik dosyası değil.");
     await create({ ...d, visibility: "draft" });
   }) });
-  const sample = run(async () => create(await (await fetch("/ornek-karagoz.json")).json()));
+  const sample = run(async () => create(await (await fetch("ornek-karagoz.json")).json()));
   app.replaceChildren(
     h("div", { className: "row between" }, h("h1", null, "Etkinliklerim"), h("div", { className: "row" }, h("button", { className: "main", onclick: run(() => create({ title: "Yeni etkinlik" })) }, "Yeni etkinlik"), h("button", { onclick: () => pick.click() }, "Dosyadan al"), pick)),
     list.length ? cards(list, a => [
@@ -143,12 +156,12 @@ async function results() {
 }
 function account() {
   const pw = (name, text, ac) => field(text, h("input", { name, type: "password", required: true, minLength: name === "password" ? 8 : 1, autocomplete: ac }));
-  const f1 = h("form", { className: "box", onsubmit: run(async () => { await api("POST", "/password", Object.fromEntries(new FormData(f1))); f1.reset(); toast("Şifren değişti."); }) }, h("h2", null, "Şifre değiştir"), pw("current", "Mevcut şifre", "current-password"), pw("password", "Yeni şifre (en az 8 karakter)", "new-password"), h("button", null, "Değiştir"));
+  const f1 = h("form", { className: "box", onsubmit: run(async () => { setToken((await api("POST", "/password", Object.fromEntries(new FormData(f1)))).token); f1.reset(); toast("Şifren değişti."); }) }, h("h2", null, "Şifre değiştir"), pw("current", "Mevcut şifre", "current-password"), pw("password", "Yeni şifre (en az 8 karakter)", "new-password"), h("button", null, "Değiştir"));
   const f2 = h("form", { className: "box", onsubmit: run(async () => {
     if (!confirm("Hesabın, etkinliklerin, yüklediğin videolar ve tüm sonuçlar kalıcı olarak silinecek. Emin misin?")) return;
-    await api("POST", "/delete-account", Object.fromEntries(new FormData(f2))); me = null; go("/");
+    await api("POST", "/delete-account", Object.fromEntries(new FormData(f2))); me = null; setToken(null); go("/");
   }) }, h("h2", null, "Hesabı sil"), h("p", null, "Etkinliklerin ve sonuçların da silinir, geri alınamaz."), pw("current", "Şifren", "current-password"), h("button", { className: "danger" }, "Hesabımı sil"));
-  app.replaceChildren(h("div", { className: "narrow" }, h("h1", null, "Hesabım"), h("p", null, `${me.name} · ${me.email}`), h("p", null, h("button", { onclick: run(async () => { await api("POST", "/logout", {}); me = null; go("/"); }) }, "Çıkış yap")), f1, f2));
+  app.replaceChildren(h("div", { className: "narrow" }, h("h1", null, "Hesabım"), h("p", null, `${me.name} · ${me.email}`), h("p", null, h("button", { onclick: run(async () => { await api("POST", "/logout", {}); me = null; setToken(null); go("/"); }) }, "Çıkış yap")), f1, f2));
 }
 
 /* ---------- çözme ---------- */
@@ -161,7 +174,7 @@ async function activity(id) {
   app.replaceChildren(h("div", { className: "stage" },
     h("div", null, h("h1", null, a.title), a.description && h("p", { style: "white-space:pre-wrap" }, a.description), h("p", { className: "soft" }, `${a.question_count} durak · Hazırlayan: ${a.owner_name}`)),
     h("div", null, h("div", { className: "box" }, h("h2", null, "Hazır mısın?"), h("p", null, "Video soru olan yerlerde kendiliğinden durur."), f),
-      (a.owner || a.allow_download) && h("div", { className: "box" }, h("h2", null, "İndir"), h("div", { className: "row" }, link("#/kagit/" + id, "Soru kağıdı"), a.video_type === "file" && a.video_ref && h("a", { className: "btn", href: `/video/${a.video_ref}?indir` }, "Video dosyası"))),
+      (a.owner || a.allow_download) && h("div", { className: "box" }, h("h2", null, "İndir"), h("div", { className: "row" }, link("#/kagit/" + id, "Soru kağıdı"), a.video_type === "file" && a.video_ref && saver(`/video/${a.video_ref}?indir`, "Video dosyası"))),
       (a.owner || a.admin) && h("div", { className: "row" }, a.owner && link("#/duzenle/" + id, "Düzenle"), a.owner && link("#/rapor/" + id, "Rapor"), !a.owner && h("button", { className: "danger", onclick: run(() => remove(id, "/kesfet")) }, "Yönetici olarak sil")))));
 }
 async function remove(id, back) {
@@ -312,7 +325,7 @@ async function editor(id) {
     bar.hidden = false; bar.value = 0; upload.disabled = true;
     try {
       const r = await new Promise((ok, no) => {
-        const x = new XMLHttpRequest(); x.open("PUT", "/api/videos"); x.setRequestHeader("X-File-Name", encodeURIComponent(f.name));
+        const x = new XMLHttpRequest(); x.open("PUT", API + "/api/videos"); x.setRequestHeader("Authorization", "Bearer " + token); x.setRequestHeader("X-File-Name", encodeURIComponent(f.name));
         x.upload.onprogress = p => (bar.value = p.loaded / p.total); x.onerror = () => no(new Error("Yükleme yarıda kaldı. Tekrar dene."));
         x.onload = () => { let d = {}; try { d = JSON.parse(x.responseText); } catch {} x.status === 200 ? ok(d) : no(new Error(d.error || "Yüklenemedi.")); }; x.send(f);
       });
@@ -332,7 +345,7 @@ async function editor(id) {
           check("Çözenler soru kağıdını ve yüklediğim videoyu indirebilsin", a.allow_download, v => { a.allow_download = v; touch(); }), check("İleri sarmayı engelle", a.no_seek, v => { a.no_seek = v; touch(); })),
         h("div", { className: "box" }, h("h2", null, "Video"), field("YouTube bağlantısı", url), h("p", null, h("button", { onclick: () => { const v = ytId(url.value); if (!v) return toast("Bu bir YouTube bağlantısına benzemiyor."); Object.assign(a, { video_type: "youtube", video_ref: v }); touch(); showVideo(); } }, "Bu videoyu kullan")),
           field(`Ya da dosya yükle (MP4 veya WebM, en fazla ${maxMb} MB)`, upload), bar, h("p", { className: "soft" }, "Yalnızca sana ait ya da kullanma iznin olan videoları yükle.")),
-        h("div", { className: "box" }, h("h2", null, "İndir"), h("div", { className: "row" }, link("#/kagit/" + id, "Soru kağıdı"), h("a", { className: "btn", href: `/api/activities/${id}/export.json` }, "Etkinlik dosyası"), h("a", { className: "btn", href: `/api/activities/${id}/results.csv` }, "Sonuçlar (CSV)")), h("p", { className: "soft" }, "Son kaydedilen hali indirilir. Etkinlik dosyasını başka bir hesapta “Dosyadan al” ile açabilirsin.")),
+        h("div", { className: "box" }, h("h2", null, "İndir"), h("div", { className: "row" }, link("#/kagit/" + id, "Soru kağıdı"), saver(`/api/activities/${id}/export.json`, "Etkinlik dosyası"), saver(`/api/activities/${id}/results.csv`, "Sonuçlar (CSV)")), h("p", { className: "soft" }, "Son kaydedilen hali indirilir. Etkinlik dosyasını başka bir hesapta “Dosyadan al” ile açabilirsin.")),
         h("div", { className: "row" }, h("button", { onclick: run(async () => { const n = await api("POST", "/activities", { ...a, title: a.title + " (kopya)", visibility: "draft" }); dirty = false; go("/duzenle/" + n.id); }) }, "Kopyasını çıkar"), h("button", { className: "danger", onclick: run(() => remove(id, "/etkinliklerim")) }, "Etkinliği sil")))));
   drawList(); showVideo();
 }
@@ -340,7 +353,7 @@ async function editor(id) {
 /* ---------- rapor ve kağıt ---------- */
 async function report(id) {
   const r = await api("GET", `/activities/${id}/report`), n = r.attempts.length, avg = n ? Math.round(r.attempts.reduce((s, t) => s + t.score, 0) / n) : 0;
-  app.replaceChildren(h("div", { className: "row between" }, h("h1", null, r.title), h("div", { className: "row" }, link("#/duzenle/" + id, "Düzenle"), n > 0 && h("a", { className: "btn main", href: `/api/activities/${id}/results.csv` }, "Sonuçları indir"))),
+  app.replaceChildren(h("div", { className: "row between" }, h("h1", null, r.title), h("div", { className: "row" }, link("#/duzenle/" + id, "Düzenle"), n > 0 && saver(`/api/activities/${id}/results.csv`, "Sonuçları indir", "main"))),
     ...(n ? [h("div", { className: "nums" }, h("div", null, h("b", null, n), "tamamlanan deneme"), h("div", null, h("b", null, avg), "ortalama puan")),
       h("h2", null, "Sorulara göre doğru oranı"), ...r.stats.map((s, i) => { const p = s.answered ? Math.round((100 * s.right) / s.answered) : 0; return h("div", null, h("div", null, `${i + 1}. ${s.text} `, h("b", null, s.answered ? `%${p}` : "cevap yok")), h("div", { className: "meter" }, h("i", { style: `width:${p}%` }))); }),
       h("h2", { style: "margin-top:28px" }, "Çözenler"), ...r.attempts.map(t => h("details", { className: "q" }, h("summary", null, h("b", null, `${t.name}: ${t.score}`), ` · ${t.points}/${t.max_points} puan · ${date(t.finished)}${t.guest ? " · misafir" : ""}`),
@@ -355,7 +368,7 @@ async function paper(id) {
 }
 
 /* ---------- yönlendirme ---------- */
-async function whoami() { const r = await api("GET", "/me"); me = r.user; maxMb = r.maxVideoMb; }
+async function whoami() { const r = await api("GET", "/me"); me = r.user; if (!me) setToken(null); maxMb = r.maxVideoMb; }
 const PAGES = [[/^\/$/, home], [/^\/giris$/, () => auth(false)], [/^\/kayit$/, () => auth(true)], [/^\/kesfet$/, explore], [/^\/etkinliklerim$/, mine, 1], [/^\/sonuclarim$/, results, 1], [/^\/hesap$/, account, 1],
   [/^\/e\/([\w-]+)$/, activity], [/^\/duzenle\/([\w-]+)$/, editor, 1], [/^\/rapor\/([\w-]+)$/, report, 1], [/^\/kagit\/([\w-]+)$/, paper]];
 let here = location.hash;

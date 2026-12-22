@@ -1,16 +1,43 @@
-// Veritabanı: DATABASE_URL varsa gerçek Postgres, yoksa ./veri klasöründe yerel Postgres (PGlite).
+// Veritabanı: DATABASE_URL varsa gerçek Postgres, Neon adresiyse HTTPS üzerinden bağlanır; yoksa ./veri klasöründe yerel Postgres (PGlite).
 import { randomBytes, scrypt as scryptCb, timingSafeEqual } from "node:crypto";
 import { promisify } from "node:util";
 
 const scrypt = promisify(scryptCb);
 let client;
-if (process.env.DATABASE_URL) {
+const URL_ = process.env.DATABASE_URL || "";
+if (URL_.includes(".neon.tech")) client = neonHttp(URL_);
+else if (URL_) {
   const { default: pg } = await import("pg");
   client = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: 5 });
   client.on("error", e => console.error("Veritabanı bağlantısı:", e.message));
 } else {
   const { PGlite } = await import("@electric-sql/pglite");
   client = await PGlite.create(process.env.DATA_DIR || "./veri");
+}
+
+// Neon'un HTTPS sorgu ucu: ek paket gerektirmez.
+function neonHttp(conn) {
+  const host = new URL(conn).hostname.replace(/^[^.]+\./, "api.");
+  const send = v => (v === null || v === undefined ? null : Buffer.isBuffer(v) ? "\\x" + v.toString("hex") : String(v));
+  const read = (type, v) => {
+    if (v === null) return null;
+    if (type === 16) return v === "t" || v === true;
+    if ([20, 21, 23, 700, 701].includes(type)) return Number(v);
+    if (type === 114 || type === 3802) return JSON.parse(v);
+    if (type === 17) return Buffer.from(v.slice(2), "hex");
+    if (type === 1184) return new Date(v.replace(" ", "T").replace(/([+-]\d\d)$/, "$1:00"));
+    return v;
+  };
+  return {
+    async query(query, params = []) {
+      const r = await fetch(`https://${host}/sql`, { method: "POST", body: JSON.stringify({ query, params: params.map(send) }),
+        headers: { "Content-Type": "application/json", "Neon-Connection-String": conn, "Neon-Raw-Text-Output": "true", "Neon-Array-Mode": "true" } });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error("Veritabanı: " + (d.message || r.status));
+      return { rows: d.rows.map(row => Object.fromEntries(row.map((v, i) => [d.fields[i].name, read(d.fields[i].dataTypeID, v)]))) };
+    },
+    close: async () => {}
+  };
 }
 
 export const q = async (sql, params = []) => (await client.query(sql, params)).rows;

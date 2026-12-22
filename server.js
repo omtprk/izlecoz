@@ -8,6 +8,7 @@ const ADMIN = (process.env.ADMIN_EMAIL || "").trim().toLowerCase();
 const CHUNK = 1024 * 1024;
 const MAX_VIDEO = Number(process.env.MAX_VIDEO_MB || 60) * CHUNK;   // tek dosya
 const MAX_TOTAL = Number(process.env.MAX_USER_MB || 200) * CHUNK;   // üye başına toplam
+const MAX_ALL = Number(process.env.MAX_ALL_MB || 100000) * CHUNK;   // sitedeki tüm videolar
 const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 
 class Fail extends Error { constructor(code, msg) { super(msg); this.code = code; } }
@@ -79,20 +80,18 @@ async function readBody(req) {
   try { const b = JSON.parse(Buffer.concat(parts).toString() || "{}"); return b && typeof b === "object" ? b : {}; }
   catch { fail(400, "Geçersiz veri."); }
 }
-const cookieOf = req => /(?:^|;\s*)durak=([\w-]+)/.exec(req.headers.cookie || "")?.[1];
+const tokenOf = req => /^Bearer ([\w-]{20,100})$/.exec(req.headers.authorization || "")?.[1];
 async function userOf(req) {
-  const t = cookieOf(req);
+  const t = tokenOf(req);
   if (!t) return null;
   const u = await one("select u.id,u.name,u.email from sessions s join users u on u.id=s.user_id where s.token=$1 and s.expires>now()", [sha(t)]);
   return u ? { ...u, admin: !!ADMIN && u.email === ADMIN } : null;
 }
-const setCookie = (req, res, value, age) =>
-  res.setHeader("Set-Cookie", `durak=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${age}${req.headers["x-forwarded-proto"] === "https" ? "; Secure" : ""}`);
-async function openSession(req, res, id) {
+async function openSession(id) {
   const t = randomBytes(32).toString("base64url");
   await q("delete from sessions where expires<now()");
   await q("insert into sessions values($1,$2,now()+interval '30 days')", [sha(t), id]);
-  setCookie(req, res, t, 30 * 86400);
+  return { token: t };
 }
 const fails = new Map(); // e-posta -> {n, until}
 function guard(email) {
@@ -123,28 +122,25 @@ const routes = [];
 const on = (method, path, fn) => routes.push({ method, re: new RegExp("^" + path.replace(/:id/g, "([\\w-]+)") + "$"), fn });
 
 on("GET", "/api/me", ({ u }) => ({ user: u, maxVideoMb: MAX_VIDEO / CHUNK }));
-on("POST", "/api/signup", async ({ req, res, b }) => {
+on("POST", "/api/signup", async ({ b }) => {
   const name = str(b.name, 60), email = str(b.email, 200).toLowerCase();
   if (!name) fail(400, "Adını yaz.");
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) fail(400, "Geçerli bir e-posta yaz.");
   const pass = await hashPassword(password(b.password));
   const u = await one("insert into users(name,email,pass) values($1,$2,$3) on conflict do nothing returning id", [name, email, pass]);
   if (!u) fail(409, "Bu e-postayla zaten bir hesap var.");
-  await openSession(req, res, u.id);
-  return {};
+  return openSession(u.id);
 });
-on("POST", "/api/login", async ({ req, res, b }) => {
+on("POST", "/api/login", async ({ b }) => {
   const email = str(b.email, 200).toLowerCase();
   guard(email);
   const u = await one("select id,pass from users where email=$1", [email]);
   if (!u || typeof b.password !== "string" || b.password.length > 200 || !(await checkPassword(b.password, u.pass))) { missed(email); fail(401, "E-posta veya şifre yanlış."); }
   fails.delete(email);
-  await openSession(req, res, u.id);
-  return {};
+  return openSession(u.id);
 });
-on("POST", "/api/logout", async ({ req, res }) => {
-  await q("delete from sessions where token=$1", [sha(cookieOf(req) || "")]);
-  setCookie(req, res, "", 0);
+on("POST", "/api/logout", async ({ req }) => {
+  await q("delete from sessions where token=$1", [sha(tokenOf(req) || "")]);
   return {};
 });
 async function confirmPassword(u, pw) {
@@ -152,18 +148,16 @@ async function confirmPassword(u, pw) {
   const row = await one("select pass from users where id=$1", [u.id]);
   if (typeof pw !== "string" || pw.length > 200 || !(await checkPassword(pw, row.pass))) { missed(u.email); fail(403, "Mevcut şifre yanlış."); }
 }
-on("POST", "/api/password", async ({ req, res, u, b }) => {
+on("POST", "/api/password", async ({ u, b }) => {
   await confirmPassword(u, b.current);
   await q("update users set pass=$1 where id=$2", [await hashPassword(password(b.password)), u.id]);
   await q("delete from sessions where user_id=$1", [u.id]);
-  await openSession(req, res, u.id);
-  return {};
+  return openSession(u.id);
 });
-on("POST", "/api/delete-account", async ({ req, res, u, b }) => {
+on("POST", "/api/delete-account", async ({ u, b }) => {
   await confirmPassword(u, b.current);
   await q("delete from attempts where user_id=$1", [u.id]);
   await q("delete from users where id=$1", [u.id]);
-  setCookie(req, res, "", 0);
   return {};
 });
 
@@ -267,11 +261,13 @@ on("GET", "/api/activities/:id/paper", async ({ u, id }) => {
 on("PUT", "/api/videos", async ({ req, u }) => {
   mustUser(u);
   let name; try { name = str(decodeURIComponent(req.headers["x-file-name"] || ""), 150); } catch { name = ""; }
-  const size = Number(req.headers["content-length"]) || 0;
+  const size = Number(req.headers["x-size"] || req.headers["content-length"]) || 0;
   if (size > MAX_VIDEO) fail(413, `Video en fazla ${MAX_VIDEO / CHUNK} MB olabilir.`);
   await dropUnusedVideos(u.id);
   const { used } = await one("select coalesce(sum(size),0)::int as used from videos where owner=$1", [u.id]);
   if (used + size > MAX_TOTAL) fail(413, `Toplam ${MAX_TOTAL / CHUNK} MB video sınırın doldu.`);
+  const { all } = await one("select coalesce(sum(size),0)::float8 as all from videos");
+  if (all + size > MAX_ALL) fail(413, "Sitenin video alanı doldu. YouTube bağlantısı kullanabilirsin.");
   let id, n = 0, total = 0, buf = Buffer.alloc(0);
   const push = async part => { await q("insert into video_chunks values($1,$2,$3)", [id, n++, part]); };
   try {
@@ -295,7 +291,8 @@ on("GET", "/video/:id", async ({ req, res, u, id, url }) => {
   const v = UUID.test(id) && (await one("select * from videos where id=$1 and ready", [id]));
   if (!v) fail(404, "Video bulunamadı.");
   const save = url.searchParams.has("indir");
-  if (v.owner !== u?.id && !(await one(`select 1 from activities where video_type='file' and video_ref=$1 and visibility<>'draft' ${save ? "and allow_download" : ""}`, [id]))) fail(403, "Bu videoya erişimin yok.");
+  // Adres tahmin edilemez ve <video> etiketi oturum gönderemez; oynatmak için adres yeterli, indirmek için izin gerekir.
+  if (save && v.owner !== u?.id && !(await one("select 1 from activities where video_type='file' and video_ref=$1 and visibility<>'draft' and allow_download", [id]))) fail(403, "Bu videoyu indirme iznin yok.");
   const head = { "Content-Type": v.mime, "Accept-Ranges": "bytes", "Cache-Control": "private, max-age=3600" };
   if (save) head["Content-Disposition"] = fileName(v.name.replace(/\.\w+$/, ""), v.mime.slice(6));
   const m = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || "");
@@ -319,20 +316,26 @@ on("GET", "/video/:id", async ({ req, res, u, id, url }) => {
 const FILES = { "/": ["index.html", "text/html"], "/app.js": ["app.js", "text/javascript"], "/style.css": ["style.css", "text/css"], "/ornek-karagoz.json": ["ornek-karagoz.json", "application/json"] };
 const CSP = "default-src 'self'; script-src 'self' https://www.youtube.com; frame-src https://www.youtube.com; img-src 'self' data: https://i.ytimg.com; style-src 'self' 'unsafe-inline'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'";
 
-http.createServer(async (req, res) => {
+export const server = http.createServer(async (req, res) => {
   res.setHeader("Content-Security-Policy", CSP);
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+  // Oturum çerezle değil Authorization başlığıyla taşınır; bu yüzden her kaynağa açık olması güvenlidir.
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Expose-Headers", "Content-Disposition");
+  if (req.method === "OPTIONS") {
+    res.writeHead(204, { "Access-Control-Allow-Methods": "GET,POST,PUT,DELETE", "Access-Control-Allow-Headers": "Authorization,Content-Type,X-File-Name", "Access-Control-Max-Age": "86400" });
+    return res.end();
+  }
   const json = (code, data) => { res.writeHead(code, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" }); res.end(JSON.stringify(data)); };
   try {
     const url = new URL(req.url, "http://x");
-    const file = req.method === "GET" && Object.hasOwn(FILES, url.pathname) && FILES[url.pathname];
+    const file = !process.env.NEON_BRANCH_ID && req.method === "GET" && Object.hasOwn(FILES, url.pathname) && FILES[url.pathname];
     if (file) {
-      const body = await readFile(new URL("./public/" + file[0], import.meta.url));
+      const body = await readFile(new URL("./docs/" + file[0], import.meta.url));
       res.writeHead(200, { "Content-Type": file[1] + "; charset=utf-8", "Cache-Control": "no-cache" });
       return res.end(body);
     }
-    if (req.method !== "GET" && req.headers.origin && new URL(req.headers.origin).host !== req.headers.host) fail(403, "İstek reddedildi.");
     for (const r of routes) {
       const m = r.method === req.method && r.re.exec(url.pathname);
       if (!m) continue;
@@ -348,4 +351,5 @@ http.createServer(async (req, res) => {
     if (!req.complete) res.setHeader("Connection", "close");
     json(e.code >= 400 && e instanceof Fail ? e.code : 500, { error: e instanceof Fail ? e.message : "Sunucuda bir hata oldu. Tekrar dene." });
   }
-}).listen(PORT, () => console.log(`Durak hazır: http://localhost:${PORT}`));
+});
+if (!process.env.NEON_BRANCH_ID) server.listen(PORT, () => console.log(`Durak hazır: http://localhost:${PORT}`));
