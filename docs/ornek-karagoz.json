@@ -4,12 +4,13 @@
   "description": "Videoyu izle, video durunca soruları yanıtla.",
   "video_type": "youtube",
   "video_ref": "qMT0YzXFSc8",
+  "category": "Türkçe",
   "visibility": "draft",
   "allow_download": true,
   "no_seek": false,
   "questions": [
     { "type": "choice", "time": 30, "points": 1, "text": "Karagöz hangi sanat türüne girer?", "options": ["Kukla operası", "Gölge oyunu", "Orta oyunu", "Pandomim"], "answer": [1], "why": "Tasvirlerin gölgesi ışıkla perdeye yansıtılır; bu yüzden bir gölge oyunudur." },
-    { "type": "choice", "time": 60, "points": 1, "text": "Perdede oynatılan tasvirler geleneksel olarak neyden yapılır?", "options": ["Deve veya sığır derisinden", "İnce ahşap levhalardan", "Renkli cam parçalarından", "Bakır tellerden"], "answer": [0], "why": "Tasvirler işlenmiş deve ya da sığır derisinden hazırlanır ve çubuklarla oynatılır." },
+    { "type": "choice", "time": 60, "points": 1, "text": "Perdede oynatılan tasvirler geleneksel olarak neyden yapılır?", "options": ["Deve veya manda derisinden", "İnce ahşap levhalardan", "Renkli cam parçalarından", "Bakır tellerden"], "answer": [0], "why": "Tasvirler işlenmiş deve ya da manda derisinden hazırlanır ve çubuklarla oynatılır." },
     { "type": "text", "time": 90, "points": 1, "text": "Tasvirleri oynatan baş sanatçıya ne ad verilir?", "accepted": ["hayali", "hayalî", "karagözcü"], "why": "Oyunu hayali yürütür. Yardak ise onun yanında yetişen yardımcıdır." },
     { "type": "choice", "time": 118, "points": 1, "text": "Oyunun asıl hikâyesinin anlatıldığı bölüm hangisidir?", "options": ["Mukaddime", "Muhavere", "Perde gazeli", "Fasıl"], "answer": [3], "why": "Mukaddime giriş, muhavere karşılıklı konuşmadır; asıl olay fasılda geçer." }
   ]

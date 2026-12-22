@@ -16,6 +16,46 @@ const fail = (code, msg) => { throw new Fail(code, msg); };
 const str = (v, max) => (typeof v === "string" ? v : "").trim().slice(0, max);
 const sha = s => createHash("sha256").update(s).digest("hex");
 
+const SITE = process.env.SITE_URL || `http://localhost:${PORT}/`;
+const MAIL_URL = process.env.MAIL_URL || "", MAIL_KEY = process.env.MAIL_KEY || "";
+const CATEGORIES = ["Türkçe", "Matematik", "Fen", "Sosyal bilgiler", "Yabancı dil", "Sanat ve müzik", "Teknoloji", "Diğer"];
+
+/* ---------- e-posta ve bildirim ---------- */
+const esc = s => String(s).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+// Günlük gönderim sınırı var: şifre ve doğrulama mailleri için yer kalsın diye bilgilendirmeler daha erken durur.
+async function mail(to, subject, text, link, label, limit = 90) {
+  if (!MAIL_URL) return false;
+  const { n } = await one("select count(*)::int as n from mails where created>now()-interval '1 day'");
+  if (n >= limit) return false;
+  const url = link ? SITE + "#" + link : "";
+  const html = `<div style="font:16px/1.5 Arial,sans-serif;color:#1c1a17;max-width:520px;margin:auto"><div style="background:#ffcb2e;padding:16px 22px;font-size:22px;font-weight:bold">İzleçöz</div><div style="padding:22px">${text.split("\n").map(p => `<p>${esc(p)}</p>`).join("")}${url ? `<p><a href="${esc(url)}" style="background:#1c1a17;color:#fff;padding:12px 20px;border-radius:8px;text-decoration:none;display:inline-block">${esc(label)}</a></p>` : ""}</div></div>`;
+  try {
+    await q("insert into mails default values");
+    const r = await fetch(MAIL_URL, { method: "POST", signal: AbortSignal.timeout(15000), body: JSON.stringify({ key: MAIL_KEY, to, subject, text: text + (url ? `\n\n${label}: ${url}` : ""), html }) });
+    const d = await r.json();
+    if (!d.ok) throw new Error("reddedildi");
+    return true;
+  } catch (e) { console.error("E-posta gönderilemedi:", e.message); return false; }
+}
+const notify = (user, text, link = "") => q("insert into notifications(user_id,text,link) values($1,$2,$3)", [user, text, link]);
+async function newToken(user, kind, hours) {
+  const { n } = await one("select count(*)::int as n from tokens where user_id=$1 and kind=$2 and created>now()-interval '1 hour'", [user, kind]);
+  if (n >= 3) return null;
+  const t = randomBytes(32).toString("base64url");
+  await q("delete from tokens where expires<now()-interval '1 day'");
+  await q("insert into tokens(token,user_id,kind,expires) values($1,$2,$3,now()+$4::int*interval '1 hour')", [sha(t), user, kind, hours]);
+  return t;
+}
+async function useToken(t, kind) {
+  const row = await one("delete from tokens where token=$1 and kind=$2 returning user_id, expires>now() as ok", [sha(str(t, 100)), kind]);
+  return row?.ok ? row.user_id : fail(400, "Bu bağlantının süresi dolmuş ya da daha önce kullanılmış. Yenisini iste.");
+}
+async function sendVerify(u, first) {
+  const t = await newToken(u.id, "verify", 48);
+  if (!t) fail(429, "Kısa sürede çok fazla istedin. Bir saat sonra tekrar dene.");
+  return mail(u.email, first ? "İzleçöz'e hoş geldin" : "E-postanı doğrula", `Merhaba ${u.name},\n${first ? "Hesabın hazır. Hemen bir video seçip ilk etkinliğini kurabilirsin.\n" : ""}E-postanın sana ait olduğunu doğrulamak için düğmeye bas. Bağlantı 48 saat geçerli.\nBu hesabı sen açmadıysan bu maili yok sayabilirsin.`, "/dogrula/" + t, "E-postamı doğrula");
+}
+
 /* ---------- etkinlik verisi ---------- */
 function cleanQuestion(x) {
   x = x && typeof x === "object" ? x : {};
@@ -38,7 +78,7 @@ async function cleanActivity(b, userId) {
     title: str(b.title, 150) || "Adsız etkinlik", description: str(b.description, 2000),
     video_type: b.video_type === "file" ? "file" : "youtube", video_ref: str(b.video_ref, 60),
     visibility: ["draft", "link", "public"].includes(b.visibility) ? b.visibility : "draft",
-    allow_download: b.allow_download === true, no_seek: b.no_seek === true,
+    category: CATEGORIES.includes(b.category) ? b.category : "", allow_download: b.allow_download === true, no_seek: b.no_seek === true,
     questions: (Array.isArray(b.questions) ? b.questions : []).slice(0, 100).map(cleanQuestion).sort((x, y) => x.time - y.time)
   };
   const ids = new Set();
@@ -84,7 +124,7 @@ const tokenOf = req => /^Bearer ([\w-]{20,100})$/.exec(req.headers.authorization
 async function userOf(req) {
   const t = tokenOf(req);
   if (!t) return null;
-  const u = await one("select u.id,u.name,u.email from sessions s join users u on u.id=s.user_id where s.token=$1 and s.expires>now()", [sha(t)]);
+  const u = await one("select u.id,u.name,u.email,u.verified,u.notify_mail from sessions s join users u on u.id=s.user_id where s.token=$1 and s.expires>now()", [sha(t)]);
   return u ? { ...u, admin: !!ADMIN && u.email === ADMIN } : null;
 }
 async function openSession(id) {
@@ -121,7 +161,8 @@ const cell = v => { let s = String(v ?? ""); if (/^[=+\-@\t\r]/.test(s)) s = "'"
 const routes = [];
 const on = (method, path, fn) => routes.push({ method, re: new RegExp("^" + path.replace(/:id/g, "([\\w-]+)") + "$"), fn });
 
-on("GET", "/api/me", ({ u }) => ({ user: u, maxVideoMb: MAX_VIDEO / CHUNK }));
+on("GET", "/api/me", async ({ u }) => ({ user: u, maxVideoMb: MAX_VIDEO / CHUNK, mailOn: !!MAIL_URL, categories: CATEGORIES,
+  unread: u ? (await one("select count(*)::int as n from notifications where user_id=$1 and not seen", [u.id])).n : 0 }));
 on("POST", "/api/signup", async ({ b }) => {
   const name = str(b.name, 60), email = str(b.email, 200).toLowerCase();
   if (!name) fail(400, "Adını yaz.");
@@ -129,6 +170,8 @@ on("POST", "/api/signup", async ({ b }) => {
   const pass = await hashPassword(password(b.password));
   const u = await one("insert into users(name,email,pass) values($1,$2,$3) on conflict do nothing returning id", [name, email, pass]);
   if (!u) fail(409, "Bu e-postayla zaten bir hesap var.");
+  await notify(u.id, "Hoş geldin! İlk etkinliğini kurmak için Etkinliklerim sayfasından başla.", "/etkinliklerim");
+  await sendVerify({ id: u.id, name, email }, true);
   return openSession(u.id);
 });
 on("POST", "/api/login", async ({ b }) => {
@@ -154,6 +197,72 @@ on("POST", "/api/password", async ({ u, b }) => {
   await q("delete from sessions where user_id=$1", [u.id]);
   return openSession(u.id);
 });
+on("POST", "/api/forgot", async ({ b }) => {
+  if (!MAIL_URL) fail(503, "Şifre yenileme maili henüz açık değil. İletişim sayfasından bize yazabilirsin.");
+  const u = await one("select id,name,email from users where email=$1", [str(b.email, 200).toLowerCase()]);
+  const t = u && (await newToken(u.id, "reset", 1));
+  if (t) await mail(u.email, "Şifreni yenile", `Merhaba ${u.name},\nYeni şifre belirlemek için düğmeye bas. Bağlantı 1 saat geçerli ve bir kez kullanılabilir.\nBunu sen istemediysen bir şey yapmana gerek yok, şifren değişmez.`, "/sifre-yenile/" + t, "Yeni şifre belirle", 100);
+  return {};
+});
+on("POST", "/api/reset", async ({ b }) => {
+  const pass = await hashPassword(password(b.password)), id = await useToken(b.token, "reset");
+  const u = await one("update users set pass=$1,verified=true where id=$2 returning email", [pass, id]);
+  await q("delete from sessions where user_id=$1", [id]);
+  await q("delete from tokens where user_id=$1 and kind='reset'", [id]);
+  fails.delete(u.email);
+  await notify(id, "Şifren yenilendi. Bunu sen yapmadıysan hemen şifreni tekrar değiştir.", "/hesap");
+  return openSession(id);
+});
+on("POST", "/api/verify", async ({ b }) => { await q("update users set verified=true where id=$1", [await useToken(b.token, "verify")]); return {}; });
+on("POST", "/api/resend", async ({ u }) => {
+  mustUser(u);
+  if (u.verified) fail(400, "E-postan zaten doğrulanmış.");
+  if (!(await sendVerify(u, false))) fail(503, "Mail şu an gönderilemedi. Daha sonra tekrar dene.");
+  return {};
+});
+on("POST", "/api/profile", async ({ u, b }) => {
+  const name = str(b.name, 60);
+  if (!name) fail(400, "Adını yaz.");
+  await q("update users set name=$1,notify_mail=$2 where id=$3", [name, b.notify_mail === true, mustUser(u).id]);
+  return {};
+});
+on("GET", "/api/notifications", ({ u }) => q("select text,link,seen,created from notifications where user_id=$1 order by created desc limit 30", [mustUser(u).id]));
+on("POST", "/api/notifications", async ({ u }) => { await q("update notifications set seen=true where user_id=$1", [mustUser(u).id]); return {}; });
+
+/* iletişim, bildirme, yönetim */
+async function toAdmin(row, u) {
+  const { n } = await one("select count(*)::int as n from messages where created>now()-interval '1 day'");
+  if (n >= 100) fail(429, "Bugün çok fazla mesaj geldi. Yarın tekrar dene.");
+  await q("insert into messages(user_id,name,email,activity_id,text) values($1,$2,$3,$4,$5)", [u?.id || null, row.name, row.email, row.activity || null, row.text]);
+  const admin = ADMIN && (await one("select id,email from users where email=$1", [ADMIN]));
+  if (admin) { await notify(admin.id, row.activity ? "Bir etkinlik bildirildi." : `${row.name} mesaj gönderdi.`, "/yonetim"); await mail(admin.email, "İzleçöz: yeni mesaj", `${row.name} (${row.email || "e-posta yok"}):\n${row.text}`, "/yonetim", "Panele git", 50); }
+  return {};
+}
+on("POST", "/api/contact", ({ u, b }) => {
+  const row = { name: u?.name || str(b.name, 60), email: u?.email || str(b.email, 200), text: str(b.text, 2000) };
+  if (!row.name || !row.text) fail(400, "Adını ve mesajını yaz.");
+  return toAdmin(row, u);
+});
+on("POST", "/api/activities/:id/flag", async ({ u, b, id }) => {
+  const a = await visible(id, u), text = str(b.text, 1000);
+  if (!text) fail(400, "Sorunun ne olduğunu yaz.");
+  return toAdmin({ name: u?.name || "Misafir", email: u?.email || "", activity: a.id, text }, u);
+});
+const mustAdmin = u => (u?.admin ? u : fail(403, "Bu sayfa yalnızca yönetici için."));
+on("GET", "/api/admin", async ({ u }) => {
+  mustAdmin(u);
+  return { counts: await one("select (select count(*)::int from users) as users,(select count(*)::int from activities) as activities,(select count(*)::int from attempts where finished is not null) as attempts,(select coalesce(sum(size),0)::float8 from videos) as bytes,(select count(*)::int from mails where created>now()-interval '1 day') as mails"),
+    messages: await q("select m.id,m.name,m.email,m.text,m.done,m.created,m.activity_id,a.title from messages m left join activities a on a.id=m.activity_id order by m.done,m.created desc limit 100"),
+    activities: await q("select a.id,a.title,a.visibility,a.created,u.name as owner_name from activities a join users u on u.id=a.owner where a.visibility<>'draft' order by a.created desc limit 50") };
+});
+on("POST", "/api/admin/messages/:id", async ({ u, id }) => { mustAdmin(u); if (UUID.test(id)) await q("update messages set done=not done where id=$1", [id]); return {}; });
+
+on("POST", "/api/activities/:id/favorite", async ({ u, id }) => {
+  mustUser(u); await visible(id, u);
+  const off = await one("delete from favorites where user_id=$1 and activity_id=$2 returning 1 as x", [u.id, id]);
+  if (!off) await q("insert into favorites values($1,$2) on conflict do nothing", [u.id, id]);
+  return { fav: !off };
+});
 on("POST", "/api/delete-account", async ({ u, b }) => {
   await confirmPassword(u, b.current);
   await q("delete from attempts where user_id=$1", [u.id]);
@@ -161,12 +270,14 @@ on("POST", "/api/delete-account", async ({ u, b }) => {
   return {};
 });
 
-const CARD = "a.id,a.title,a.description,a.video_type,a.video_ref,a.visibility,a.updated,jsonb_array_length(a.questions) as question_count,u.name as owner_name";
-on("GET", "/api/explore", () => q(`select ${CARD} from activities a join users u on u.id=a.owner where visibility='public' order by a.updated desc limit 300`));
+const CARD = "a.category,a.id,a.title,a.description,a.video_type,a.video_ref,a.visibility,a.updated,jsonb_array_length(a.questions) as question_count,u.name as owner_name";
+on("GET", "/api/explore", ({ u }) => q(`select ${CARD},(select count(*)::int from attempts t where t.activity_id=a.id and finished is not null) as attempt_count,
+  exists(select 1 from favorites f where f.activity_id=a.id and f.user_id=$1::uuid) as fav
+  from activities a join users u on u.id=a.owner where visibility='public' order by a.updated desc limit 300`, [u?.id || null]));
 on("GET", "/api/mine", ({ u }) => q(`select ${CARD},(select count(*)::int from attempts t where t.activity_id=a.id and finished is not null) as attempt_count from activities a join users u on u.id=a.owner where a.owner=$1 order by a.updated desc`, [mustUser(u).id]));
 on("GET", "/api/my-results", ({ u }) => q("select t.id,t.activity_id,t.score,t.points,t.max_points,t.finished,a.title from attempts t join activities a on a.id=t.activity_id where t.user_id=$1 and finished is not null order by finished desc limit 300", [mustUser(u).id]));
 
-const COLS = ["title", "description", "video_type", "video_ref", "visibility", "allow_download", "no_seek", "questions"];
+const COLS = ["title", "description", "category", "video_type", "video_ref", "visibility", "allow_download", "no_seek", "questions"];
 const vals = a => COLS.map(c => (c === "questions" ? JSON.stringify(a[c]) : a[c]));
 on("POST", "/api/activities", async ({ u, b }) => {
   const a = await cleanActivity(b, mustUser(u).id), id = randomBytes(6).toString("base64url");
@@ -175,7 +286,7 @@ on("POST", "/api/activities", async ({ u, b }) => {
 });
 on("GET", "/api/activities/:id", async ({ u, id }) => {
   const a = await visible(id, u), owner = a.owner === u?.id;
-  return { id: a.id, title: a.title, description: a.description, owner_name: a.owner_name, video_type: a.video_type, video_ref: a.video_ref, visibility: a.visibility,
+  return { id: a.id, title: a.title, description: a.description, category: a.category, owner_name: a.owner_name, video_type: a.video_type, video_ref: a.video_ref, visibility: a.visibility,
     allow_download: a.allow_download, no_seek: a.no_seek, question_count: a.questions.length, owner, admin: !!u?.admin, questions: owner ? a.questions : undefined };
 });
 on("PUT", "/api/activities/:id", async ({ u, b, id }) => {
@@ -218,7 +329,13 @@ on("POST", "/api/attempts/:id/finish", async ({ u, id }) => {
   const t = await getAttempt(id, u), graded = t.questions.filter(x => x.type !== "note");
   const max = graded.reduce((s, x) => s + x.points, 0), pts = graded.reduce((s, x) => s + (t.answers[x.id]?.ok ? x.points : 0), 0);
   const score = max ? Math.round((100 * pts) / max) : 100;
-  await q("update attempts set finished=now(),points=$2,max_points=$3,score=$4 where id=$1 and finished is null", [id, pts, max, score]);
+  const first = await one("update attempts set finished=now(),points=$2,max_points=$3,score=$4 where id=$1 and finished is null returning 1 as x", [id, pts, max, score]);
+  const o = first && (await one("select u.id,u.email,u.verified,u.notify_mail,a.title from activities a join users u on u.id=a.owner where a.id=$1", [t.activity_id]));
+  if (o && o.id !== t.user_id) {
+    const text = `${t.name}, “${o.title}” etkinliğini bitirdi: ${score} puan.`, link = "/rapor/" + t.activity_id;
+    await notify(o.id, text, link);
+    if (o.verified && o.notify_mail) await mail(o.email, "Yeni sonuç geldi", text, link, "Raporu aç", 50);
+  }
   return { score, points: pts, max_points: max, review: review(t) };
 });
 on("DELETE", "/api/attempts/:id", async ({ u, id }) => {

@@ -31,3 +31,9 @@ Site e-posta göndermez. Geçici şifreyi sen verirsin:
 
 Canlı sitede bunu kendi bilgisayarında, `DATABASE_URL` tanımlıyken çalıştır.
 Yerel sitede önce siteyi durdur.
+
+## E-posta
+
+Mailler `mail/Kod.gs` dosyasındaki Google Apps Script üzerinden gider. Sunucuda `MAIL_URL` (script'in web adresi),
+`MAIL_KEY` (script'teki `KEY` özelliğiyle aynı gizli değer) ve `SITE_URL` tanımlı olmalı.
+`MAIL_URL` yoksa site çalışır ama mail gönderilmez.
