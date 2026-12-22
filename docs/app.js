@@ -3,8 +3,8 @@ const $ = id => document.getElementById(id);
 const app = $("app");
 const API = location.hostname.endsWith("github.io") ? "https://br-late-tooth-bhf2p12s-durak.compute.c-10.eu-central-1.aws.neon.tech" : ""; // canlı sitede sunucu adresi
 let token = null;
-try { token = localStorage.getItem("durak"); } catch {}
-function setToken(t) { token = t; try { t ? localStorage.setItem("durak", t) : localStorage.removeItem("durak"); } catch {} }
+try { token = localStorage.getItem("izlecoz"); } catch {}
+function setToken(t) { token = t; try { t ? localStorage.setItem("izlecoz", t) : localStorage.removeItem("izlecoz"); } catch {} }
 const auth_ = () => (token ? { Authorization: "Bearer " + token } : {});
 let me = null, maxMb = 60, leave = null, dirty = false, view = 0;
 
@@ -31,7 +31,7 @@ async function save(path) {
   const r = await fetch(API + path, { headers: auth_() });
   if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || "İndirilemedi.");
   const name = /filename\*=UTF-8''(.+)$/.exec(r.headers.get("Content-Disposition") || "")?.[1], url = URL.createObjectURL(await r.blob());
-  const a = h("a", { href: url, download: name ? decodeURIComponent(name) : "durak" });
+  const a = h("a", { href: url, download: name ? decodeURIComponent(name) : "izlecoz" });
   document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 60000);
 }
 const saver = (path, text, cls = "") => h("button", { type: "button", className: cls, onclick: run(() => save(path)) }, text);
@@ -50,7 +50,7 @@ const VIS = { draft: "Taslak", link: "Bağlantıyla açık", public: "Herkese a�
 
 function nav() {
   const now = location.hash.slice(1) || "/", a = (p, t) => h("a", { href: "#" + p, "aria-current": now === p ? "page" : null }, t);
-  $("bar").replaceChildren(h("div", null, h("a", { className: "brand", href: "#/" }, "Durak"), a("/kesfet", "Keşfet"),
+  $("bar").replaceChildren(h("div", null, h("a", { className: "brand", href: "#/" }, "İzleçöz"), a("/kesfet", "Keşfet"),
     me ? [a("/etkinliklerim", "Etkinliklerim"), a("/sonuclarim", "Sonuçlarım"), a("/hesap", "Hesabım")] : [a("/giris", "Giriş yap"), a("/kayit", "Üye ol")]));
 }
 
@@ -97,7 +97,7 @@ function ytId(s) {
 function cards(list, extra) {
   return h("div", { className: "grid" }, list.map(a => h("article", { className: "card" },
     h("a", { href: "#/e/" + a.id, className: "thumb", "aria-label": a.title }, a.video_type === "youtube" && a.video_ref ? h("img", { src: `https://i.ytimg.com/vi/${a.video_ref}/mqdefault.jpg`, alt: "", loading: "lazy" }) : a.video_ref ? "Video" : "Video yok"),
-    h("div", { className: "pad" }, h("h3", null, a.title), h("p", { className: "soft" }, `${a.question_count} durak · ${a.owner_name}`), extra?.(a)))));
+    h("div", { className: "pad" }, h("h3", null, a.title), h("p", { className: "soft" }, `${a.question_count} soru · ${a.owner_name}`), extra?.(a)))));
 }
 function home() {
   if (me) return go("/etkinliklerim");
@@ -138,7 +138,7 @@ async function mine() {
   const pick = h("input", { type: "file", accept: ".json,application/json", hidden: true, onchange: run(async e => {
     const f = e.target.files[0]; e.target.value = ""; if (!f) return;
     let d; try { d = JSON.parse(await f.text()); } catch { throw new Error("Bu dosya okunamadı."); }
-    if (!d || !Array.isArray(d.questions)) throw new Error("Bu bir Durak etkinlik dosyası değil.");
+    if (!d || !Array.isArray(d.questions)) throw new Error("Bu bir İzleçöz etkinlik dosyası değil.");
     await create({ ...d, visibility: "draft" });
   }) });
   const sample = run(async () => create(await (await fetch("ornek-karagoz.json")).json()));
@@ -172,7 +172,7 @@ async function activity(id) {
     name && field("Adın", name), h("div", { className: "row" }, h("button", { className: "main" }, "Başla"),
       !me && h("a", { href: "#/giris", className: "btn plain", onclick: () => sessionStorage.setItem("back", "/e/" + id) }, "Hesabımla gir")));
   app.replaceChildren(h("div", { className: "stage" },
-    h("div", null, h("h1", null, a.title), a.description && h("p", { style: "white-space:pre-wrap" }, a.description), h("p", { className: "soft" }, `${a.question_count} durak · Hazırlayan: ${a.owner_name}`)),
+    h("div", null, h("h1", null, a.title), a.description && h("p", { style: "white-space:pre-wrap" }, a.description), h("p", { className: "soft" }, `${a.question_count} soru · Hazırlayan: ${a.owner_name}`)),
     h("div", null, h("div", { className: "box" }, h("h2", null, "Hazır mısın?"), h("p", null, "Video soru olan yerlerde kendiliğinden durur."), f),
       (a.owner || a.allow_download) && h("div", { className: "box" }, h("h2", null, "İndir"), h("div", { className: "row" }, link("#/kagit/" + id, "Soru kağıdı"), a.video_type === "file" && a.video_ref && saver(`/video/${a.video_ref}?indir`, "Video dosyası"))),
       (a.owner || a.admin) && h("div", { className: "row" }, a.owner && link("#/duzenle/" + id, "Düzenle"), a.owner && link("#/rapor/" + id, "Rapor"), !a.owner && h("button", { className: "danger", onclick: run(() => remove(id, "/kesfet")) }, "Yönetici olarak sil")))));
@@ -190,7 +190,7 @@ async function play(a, { attempt, questions }) {
   const nextQ = () => questions.find(x => !done[x.id]);
   const status = () => {
     const left = questions.filter(x => !done[x.id]).length;
-    side.replaceChildren(h("div", { className: "box" }, h("h2", null, left ? "Video oynuyor" : "Bütün durakları geçtin"), h("p", null, left ? `Kalan durak: ${left}` : "Videoyu sonuna kadar izleyebilir ya da şimdi bitirebilirsin."), !left && h("button", { className: "main", onclick: run(finish) }, "Bitir ve puanımı gör")));
+    side.replaceChildren(h("div", { className: "box" }, h("h2", null, left ? "Video oynuyor" : "Bütün soruları geçtin"), h("p", null, left ? `Kalan soru: ${left}` : "Videoyu sonuna kadar izleyebilir ya da şimdi bitirebilirsin."), !left && h("button", { className: "main", onclick: run(finish) }, "Bitir ve puanımı gör")));
   };
   const draw = () => {
     const len = player?.length() || Math.max(1, ...questions.map(x => x.time)) * 1.05;
@@ -202,7 +202,7 @@ async function play(a, { attempt, questions }) {
     let r; try { r = await api("POST", `/attempts/${attempt}/finish`, {}); } catch (e) { over = false; throw e; }
     leave?.(); leave = null;
     if (view !== mineView) return;
-    app.replaceChildren(h("div", { className: "narrow", style: "max-width:680px" }, h("h1", null, "Son durak"), h("div", { className: "score" }, r.score), h("p", null, `100 üzerinden · ${r.points}/${r.max_points} puan`),
+    app.replaceChildren(h("div", { className: "narrow", style: "max-width:680px" }, h("h1", null, "Tamamladın!"), h("div", { className: "score" }, r.score), h("p", null, `100 üzerinden · ${r.points}/${r.max_points} puan`),
       h("div", { className: "row" }, h("button", { className: "main", onclick: () => route() }, "Yeniden çöz"), link(me ? "#/sonuclarim" : "#/kesfet", me ? "Sonuçlarım" : "Diğer etkinlikler")), h("h2", null, "Cevapların"), reviewList(r.review)));
     app.focus(); scrollTo(0, 0);
   }
@@ -211,7 +211,7 @@ async function play(a, { attempt, questions }) {
     current = x; draw();
     const at = questions.indexOf(x) + 1, body = h("form", { className: "box" }), title = h("h2", { tabIndex: -1, style: "white-space:pre-wrap" }, x.text);
     const cont = () => { current = null; status(); draw(); if (off || !player || player.ended()) advance(); else player.play(); };
-    const label = h("p", { className: "soft" }, `Durak ${at}/${questions.length}` + (x.points ? ` · ${x.points} puan` : " · Bilgi"));
+    const label = h("p", { className: "soft" }, `Soru ${at}/${questions.length}` + (x.points ? ` · ${x.points} puan` : " · Bilgi"));
     if (x.type === "note") {
       body.append(label, title, h("button", { className: "main" }, "Devam et"));
       body.onsubmit = run(async () => { await api("POST", `/attempts/${attempt}/answer`, { question: x.id }); done[x.id] = "ok"; cont(); });
@@ -291,7 +291,7 @@ async function editor(id) {
     list.querySelector("details[open] textarea")?.focus();
   };
   function drawList() {
-    list.replaceChildren(h("h2", null, `Duraklar (${a.questions.length})`), ...(a.questions.length ? a.questions.map(card) : [h("p", null, "Henüz durak yok. Videonun altındaki düğmelerle ekle.")]));
+    list.replaceChildren(h("h2", null, `Sorular (${a.questions.length})`), ...(a.questions.length ? a.questions.map(card) : [h("p", null, "Henüz soru yok. Videonun altındaki düğmelerle ekle.")]));
   }
   function card(x) {
     const sum = h("summary"), title = () => (sum.textContent = `${mmss(x.time)} · ${x.text || (x.type === "note" ? "Boş not" : "Boş soru")}`); title();
@@ -315,7 +315,7 @@ async function editor(id) {
       x.type !== "note" && field("Cevaptan sonraki açıklama (isteğe bağlı)", h("textarea", { value: x.why, maxLength: 1000, oninput: set("why") })),
       h("div", { className: "two" }, field("Zaman (dk:sn)", time), x.type !== "note" && field("Puan", h("input", { type: "number", min: 1, max: 100, value: x.points, oninput: set("points", Number) }))),
       h("div", { className: "row" }, h("button", { type: "button", onclick: () => { player?.seek(x.time); player?.pause(); box.scrollIntoView({ block: "center" }); } }, "Videoda göster"),
-        h("button", { type: "button", className: "danger", onclick: () => { if (!confirm("Bu durak silinsin mi?")) return; a.questions.splice(a.questions.indexOf(x), 1); touch(); drawList(); } }, "Sil"))));
+        h("button", { type: "button", className: "danger", onclick: () => { if (!confirm("Bu soru silinsin mi?")) return; a.questions.splice(a.questions.indexOf(x), 1); touch(); drawList(); } }, "Sil"))));
   }
   const url = h("input", { placeholder: "https://www.youtube.com/watch?v=…", value: a.video_type === "youtube" && a.video_ref ? "https://www.youtube.com/watch?v=" + a.video_ref : "" });
   const bar = h("progress", { max: 1, value: 0, hidden: true, "aria-label": "Yükleme" });

@@ -1,7 +1,7 @@
 {
-  "durak": 1,
+  "izlecoz": 1,
   "title": "Karagöz: gölge oyununu tanıyalım",
-  "description": "Videoyu izle, duraklarda soruları yanıtla.",
+  "description": "Videoyu izle, video durunca soruları yanıtla.",
   "video_type": "youtube",
   "video_ref": "qMT0YzXFSc8",
   "visibility": "draft",

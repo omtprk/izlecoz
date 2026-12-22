@@ -36,7 +36,7 @@ textarea{min-height:80px;resize:vertical}
 .hero h1{font-size:clamp(36px,7vw,68px);max-width:13ch}
 .hero p{font-size:19px;max-width:52ch}
 .demo{margin-top:44px}
-/* hat: videonun üzerindeki duraklar */
+/* hat: videonun üzerindeki sorular */
 .track{position:relative;height:30px;margin:10px 12px 14px}
 .track::before,.track i{content:"";position:absolute;left:0;top:12px;height:6px;border-radius:3px;background:var(--ink);width:100%}
 .track::before{opacity:.22}

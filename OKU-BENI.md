@@ -1,4 +1,4 @@
-# Durak
+# İzleçöz
 
 Videoya soru ekleme, çözme ve puanlama sitesi.
 

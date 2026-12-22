@@ -114,7 +114,7 @@ async function getAttempt(id, u) {
   return t;
 }
 const dropUnusedVideos = owner => q("delete from videos v where owner=$1 and created<now()-interval '1 day' and not exists(select 1 from activities a where a.video_type='file' and a.video_ref=v.id::text)", [owner]);
-const fileName = (title, ext) => `attachment; filename="durak.${ext}"; filename*=UTF-8''${encodeURIComponent(title.replace(/[^\p{L}\p{N} _-]/gu, "").trim() || "durak")}.${ext}`;
+const fileName = (title, ext) => `attachment; filename="izlecoz.${ext}"; filename*=UTF-8''${encodeURIComponent(title.replace(/[^\p{L}\p{N} _-]/gu, "").trim() || "izlecoz")}.${ext}`;
 const cell = v => { let s = String(v ?? ""); if (/^[=+\-@\t\r]/.test(s)) s = "'" + s; return `"${s.replaceAll('"', '""')}"`; };
 
 /* ---------- uçlar ---------- */
@@ -249,7 +249,7 @@ on("GET", "/api/activities/:id/results.csv", async ({ res, u, id }) => {
 on("GET", "/api/activities/:id/export.json", async ({ res, u, id }) => {
   const a = await mine(id, u);
   res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Content-Disposition": fileName(a.title, "json") });
-  res.end(JSON.stringify({ durak: 1, ...Object.fromEntries(COLS.map(c => [c, a[c]])) }, null, 2));
+  res.end(JSON.stringify({ izlecoz: 1, ...Object.fromEntries(COLS.map(c => [c, a[c]])) }, null, 2));
 });
 on("GET", "/api/activities/:id/paper", async ({ u, id }) => {
   const a = await visible(id, u), owner = a.owner === u?.id;
@@ -352,4 +352,4 @@ export const server = http.createServer(async (req, res) => {
     json(e.code >= 400 && e instanceof Fail ? e.code : 500, { error: e instanceof Fail ? e.message : "Sunucuda bir hata oldu. Tekrar dene." });
   }
 });
-if (!process.env.NEON_BRANCH_ID) server.listen(PORT, () => console.log(`Durak hazır: http://localhost:${PORT}`));
+if (!process.env.NEON_BRANCH_ID) server.listen(PORT, () => console.log(`İzleçöz hazır: http://localhost:${PORT}`));
