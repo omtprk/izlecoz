@@ -1,0 +1,351 @@
+import http from "node:http";
+import { readFile } from "node:fs/promises";
+import { createHash, randomBytes } from "node:crypto";
+import { q, one, hashPassword, checkPassword } from "./db.js";
+
+const PORT = process.env.PORT || 3000;
+const ADMIN = (process.env.ADMIN_EMAIL || "").trim().toLowerCase();
+const CHUNK = 1024 * 1024;
+const MAX_VIDEO = Number(process.env.MAX_VIDEO_MB || 60) * CHUNK;   // tek dosya
+const MAX_TOTAL = Number(process.env.MAX_USER_MB || 200) * CHUNK;   // üye başına toplam
+const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+
+class Fail extends Error { constructor(code, msg) { super(msg); this.code = code; } }
+const fail = (code, msg) => { throw new Fail(code, msg); };
+const str = (v, max) => (typeof v === "string" ? v : "").trim().slice(0, max);
+const sha = s => createHash("sha256").update(s).digest("hex");
+
+/* ---------- etkinlik verisi ---------- */
+function cleanQuestion(x) {
+  x = x && typeof x === "object" ? x : {};
+  const type = ["choice", "text", "note"].includes(x.type) ? x.type : "choice";
+  const out = {
+    id: typeof x.id === "string" && /^[a-z0-9]{4,20}$/.test(x.id) ? x.id : randomBytes(5).toString("hex"),
+    type, time: Math.min(86400, Math.max(0, Math.round(Number(x.time) || 0))),
+    text: str(x.text, 1000), why: str(x.why, 1000)
+  };
+  if (type !== "note") out.points = Math.min(100, Math.max(1, Math.round(Number(x.points) || 1)));
+  if (type === "choice") {
+    out.options = (Array.isArray(x.options) ? x.options : []).slice(0, 8).map(o => str(o, 300));
+    out.answer = [...new Set(Array.isArray(x.answer) ? x.answer : [])].filter(i => Number.isInteger(i) && i >= 0 && i < out.options.length).sort((a, b) => a - b);
+  }
+  if (type === "text") out.accepted = (Array.isArray(x.accepted) ? x.accepted : []).slice(0, 20).map(o => str(o, 200)).filter(Boolean);
+  return out;
+}
+async function cleanActivity(b, userId) {
+  const a = {
+    title: str(b.title, 150) || "Adsız etkinlik", description: str(b.description, 2000),
+    video_type: b.video_type === "file" ? "file" : "youtube", video_ref: str(b.video_ref, 60),
+    visibility: ["draft", "link", "public"].includes(b.visibility) ? b.visibility : "draft",
+    allow_download: b.allow_download === true, no_seek: b.no_seek === true,
+    questions: (Array.isArray(b.questions) ? b.questions : []).slice(0, 100).map(cleanQuestion).sort((x, y) => x.time - y.time)
+  };
+  const ids = new Set();
+  for (const x of a.questions) { while (ids.has(x.id)) x.id = randomBytes(5).toString("hex"); ids.add(x.id); }
+  if (a.video_type === "youtube") { if (!/^[\w-]{11}$/.test(a.video_ref)) a.video_ref = ""; }
+  else if (!UUID.test(a.video_ref) || !(await one("select 1 from videos where id=$1 and owner=$2 and ready", [a.video_ref, userId]))) a.video_ref = "";
+  if (a.visibility !== "draft") {
+    if (!a.video_ref) fail(400, "Yayınlamak için önce video ekle.");
+    if (!a.questions.length) fail(400, "Yayınlamak için en az bir soru ekle.");
+    a.questions.forEach((x, i) => {
+      const at = `${i + 1}. soru: `;
+      if (!x.text) fail(400, at + "metin boş.");
+      if (x.type === "choice" && (x.options.length < 2 || x.options.some(o => !o))) fail(400, at + "en az iki dolu şık gerekli.");
+      if (x.type === "choice" && !x.answer.length) fail(400, at + "doğru şıkkı işaretle.");
+      if (x.type === "text" && !x.accepted.length) fail(400, at + "kabul edilen cevabı yaz.");
+    });
+  }
+  return a;
+}
+const forSolver = x => ({ id: x.id, type: x.type, time: x.time, text: x.text, options: x.options, points: x.points, multi: x.type === "choice" && x.answer.length > 1, ...(x.type === "note" ? { why: x.why } : {}) });
+const norm = s => String(s).toLocaleLowerCase("tr").normalize("NFC").replace(/\s+/g, " ").trim().replace(/[.!?,;:]+$/, "");
+function isRight(x, v) {
+  if (x.type === "note") return true;
+  if (x.type === "text") return x.accepted.some(a => norm(a) === norm(v));
+  return JSON.stringify(v) === JSON.stringify(x.answer);
+}
+const reveal = x => (x.type === "choice" ? x.answer.map(i => x.options[i]) : x.type === "text" ? x.accepted : []);
+const review = t => t.questions.filter(x => x.type !== "note").map(x => {
+  const v = t.answers[x.id]?.v;
+  return { id: x.id, text: x.text, points: x.points, right: !!t.answers[x.id]?.ok, correct: reveal(x), why: x.why,
+    given: v === undefined ? null : x.type === "choice" ? v.map(i => x.options[i]).join(", ") : v };
+});
+
+/* ---------- yardımcılar ---------- */
+async function readBody(req) {
+  if (!(req.headers["content-type"] || "").startsWith("application/json")) fail(415, "JSON bekleniyor.");
+  const parts = []; let size = 0;
+  for await (const c of req) { size += c.length; if (size > CHUNK) fail(413, "İstek çok büyük."); parts.push(c); }
+  try { const b = JSON.parse(Buffer.concat(parts).toString() || "{}"); return b && typeof b === "object" ? b : {}; }
+  catch { fail(400, "Geçersiz veri."); }
+}
+const cookieOf = req => /(?:^|;\s*)durak=([\w-]+)/.exec(req.headers.cookie || "")?.[1];
+async function userOf(req) {
+  const t = cookieOf(req);
+  if (!t) return null;
+  const u = await one("select u.id,u.name,u.email from sessions s join users u on u.id=s.user_id where s.token=$1 and s.expires>now()", [sha(t)]);
+  return u ? { ...u, admin: !!ADMIN && u.email === ADMIN } : null;
+}
+const setCookie = (req, res, value, age) =>
+  res.setHeader("Set-Cookie", `durak=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${age}${req.headers["x-forwarded-proto"] === "https" ? "; Secure" : ""}`);
+async function openSession(req, res, id) {
+  const t = randomBytes(32).toString("base64url");
+  await q("delete from sessions where expires<now()");
+  await q("insert into sessions values($1,$2,now()+interval '30 days')", [sha(t), id]);
+  setCookie(req, res, t, 30 * 86400);
+}
+const fails = new Map(); // e-posta -> {n, until}
+function guard(email) {
+  const f = fails.get(email);
+  if (f && f.until < Date.now()) fails.delete(email);
+  else if (f?.n >= 10) fail(429, "Çok fazla hatalı deneme. 15 dakika sonra tekrar dene.");
+}
+function missed(email) {
+  if (fails.size > 10000) fails.clear();
+  fails.set(email, { n: (fails.get(email)?.n || 0) + 1, until: Date.now() + 15 * 60e3 });
+}
+const password = v => { if (typeof v !== "string" || v.length < 8 || v.length > 200) fail(400, "Şifre en az 8 karakter olmalı."); return v; };
+const mustUser = u => u || fail(401, "Önce giriş yapmalısın.");
+const getActivity = async id => (await one("select a.*, u.name as owner_name from activities a join users u on u.id=a.owner where a.id=$1", [id])) || fail(404, "Etkinlik bulunamadı.");
+async function mine(id, u) { mustUser(u); const a = await getActivity(id); if (a.owner !== u.id) fail(403, "Bu etkinlik sana ait değil."); return a; }
+async function visible(id, u) { const a = await getActivity(id); if (a.visibility === "draft" && a.owner !== u?.id) fail(404, "Etkinlik bulunamadı."); return a; }
+async function getAttempt(id, u) {
+  const t = UUID.test(id) && (await one("select * from attempts where id=$1", [id]));
+  if (!t || (t.user_id && t.user_id !== u?.id)) fail(404, "Deneme bulunamadı.");
+  return t;
+}
+const dropUnusedVideos = owner => q("delete from videos v where owner=$1 and created<now()-interval '1 day' and not exists(select 1 from activities a where a.video_type='file' and a.video_ref=v.id::text)", [owner]);
+const fileName = (title, ext) => `attachment; filename="durak.${ext}"; filename*=UTF-8''${encodeURIComponent(title.replace(/[^\p{L}\p{N} _-]/gu, "").trim() || "durak")}.${ext}`;
+const cell = v => { let s = String(v ?? ""); if (/^[=+\-@\t\r]/.test(s)) s = "'" + s; return `"${s.replaceAll('"', '""')}"`; };
+
+/* ---------- uçlar ---------- */
+const routes = [];
+const on = (method, path, fn) => routes.push({ method, re: new RegExp("^" + path.replace(/:id/g, "([\\w-]+)") + "$"), fn });
+
+on("GET", "/api/me", ({ u }) => ({ user: u, maxVideoMb: MAX_VIDEO / CHUNK }));
+on("POST", "/api/signup", async ({ req, res, b }) => {
+  const name = str(b.name, 60), email = str(b.email, 200).toLowerCase();
+  if (!name) fail(400, "Adını yaz.");
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) fail(400, "Geçerli bir e-posta yaz.");
+  const pass = await hashPassword(password(b.password));
+  const u = await one("insert into users(name,email,pass) values($1,$2,$3) on conflict do nothing returning id", [name, email, pass]);
+  if (!u) fail(409, "Bu e-postayla zaten bir hesap var.");
+  await openSession(req, res, u.id);
+  return {};
+});
+on("POST", "/api/login", async ({ req, res, b }) => {
+  const email = str(b.email, 200).toLowerCase();
+  guard(email);
+  const u = await one("select id,pass from users where email=$1", [email]);
+  if (!u || typeof b.password !== "string" || b.password.length > 200 || !(await checkPassword(b.password, u.pass))) { missed(email); fail(401, "E-posta veya şifre yanlış."); }
+  fails.delete(email);
+  await openSession(req, res, u.id);
+  return {};
+});
+on("POST", "/api/logout", async ({ req, res }) => {
+  await q("delete from sessions where token=$1", [sha(cookieOf(req) || "")]);
+  setCookie(req, res, "", 0);
+  return {};
+});
+async function confirmPassword(u, pw) {
+  mustUser(u); guard(u.email);
+  const row = await one("select pass from users where id=$1", [u.id]);
+  if (typeof pw !== "string" || pw.length > 200 || !(await checkPassword(pw, row.pass))) { missed(u.email); fail(403, "Mevcut şifre yanlış."); }
+}
+on("POST", "/api/password", async ({ req, res, u, b }) => {
+  await confirmPassword(u, b.current);
+  await q("update users set pass=$1 where id=$2", [await hashPassword(password(b.password)), u.id]);
+  await q("delete from sessions where user_id=$1", [u.id]);
+  await openSession(req, res, u.id);
+  return {};
+});
+on("POST", "/api/delete-account", async ({ req, res, u, b }) => {
+  await confirmPassword(u, b.current);
+  await q("delete from attempts where user_id=$1", [u.id]);
+  await q("delete from users where id=$1", [u.id]);
+  setCookie(req, res, "", 0);
+  return {};
+});
+
+const CARD = "a.id,a.title,a.description,a.video_type,a.video_ref,a.visibility,a.updated,jsonb_array_length(a.questions) as question_count,u.name as owner_name";
+on("GET", "/api/explore", () => q(`select ${CARD} from activities a join users u on u.id=a.owner where visibility='public' order by a.updated desc limit 300`));
+on("GET", "/api/mine", ({ u }) => q(`select ${CARD},(select count(*)::int from attempts t where t.activity_id=a.id and finished is not null) as attempt_count from activities a join users u on u.id=a.owner where a.owner=$1 order by a.updated desc`, [mustUser(u).id]));
+on("GET", "/api/my-results", ({ u }) => q("select t.id,t.activity_id,t.score,t.points,t.max_points,t.finished,a.title from attempts t join activities a on a.id=t.activity_id where t.user_id=$1 and finished is not null order by finished desc limit 300", [mustUser(u).id]));
+
+const COLS = ["title", "description", "video_type", "video_ref", "visibility", "allow_download", "no_seek", "questions"];
+const vals = a => COLS.map(c => (c === "questions" ? JSON.stringify(a[c]) : a[c]));
+on("POST", "/api/activities", async ({ u, b }) => {
+  const a = await cleanActivity(b, mustUser(u).id), id = randomBytes(6).toString("base64url");
+  await q(`insert into activities(id,owner,${COLS}) values($1,$2,${COLS.map((_, i) => "$" + (i + 3))})`, [id, u.id, ...vals(a)]);
+  return { id };
+});
+on("GET", "/api/activities/:id", async ({ u, id }) => {
+  const a = await visible(id, u), owner = a.owner === u?.id;
+  return { id: a.id, title: a.title, description: a.description, owner_name: a.owner_name, video_type: a.video_type, video_ref: a.video_ref, visibility: a.visibility,
+    allow_download: a.allow_download, no_seek: a.no_seek, question_count: a.questions.length, owner, admin: !!u?.admin, questions: owner ? a.questions : undefined };
+});
+on("PUT", "/api/activities/:id", async ({ u, b, id }) => {
+  await mine(id, u);
+  const a = await cleanActivity(b, u.id);
+  await q(`update activities set updated=now(),${COLS.map((c, i) => `${c}=$${i + 2}`)} where id=$1`, [id, ...vals(a)]);
+  await dropUnusedVideos(u.id);
+  return a;
+});
+on("DELETE", "/api/activities/:id", async ({ u, id }) => {
+  const a = await getActivity(id);
+  if (a.owner !== mustUser(u).id && !u.admin) fail(403, "Bu etkinlik sana ait değil.");
+  await q("delete from activities where id=$1", [id]);
+  await dropUnusedVideos(a.owner);
+  return {};
+});
+
+/* çözme */
+on("POST", "/api/activities/:id/start", async ({ u, b, id }) => {
+  const a = await visible(id, u), name = u?.name || str(b.name, 60);
+  if (!name) fail(400, "Adını yaz.");
+  if (!a.questions.length || !a.video_ref) fail(400, "Bu etkinlik henüz hazır değil.");
+  const t = await one("insert into attempts(activity_id,user_id,name,questions) values($1,$2,$3,$4) returning id", [id, u?.id || null, name, JSON.stringify(a.questions)]);
+  return { attempt: t.id, questions: a.questions.map(forSolver) };
+});
+on("POST", "/api/attempts/:id/answer", async ({ u, b, id }) => {
+  const t = await getAttempt(id, u), x = t.questions.find(y => y.id === b.question) || fail(404, "Soru bulunamadı.");
+  let v = null;
+  if (x.type === "text") { v = str(b.value, 500); if (!v) fail(400, "Bir cevap yaz."); }
+  if (x.type === "choice") {
+    v = [...new Set(Array.isArray(b.value) ? b.value : [])].filter(i => Number.isInteger(i) && x.options[i] !== undefined).sort((m, n) => m - n);
+    if (!v.length) fail(400, "Bir şık seç.");
+  }
+  const ok = isRight(x, v);
+  const done = await one("update attempts set answers=answers||$2::jsonb where id=$1 and finished is null and not jsonb_exists(answers,$3) returning id", [id, JSON.stringify({ [x.id]: { v, ok } }), x.id]);
+  if (!done) fail(409, "Bu soru zaten cevaplandı.");
+  return { ok, answer: x.answer, correct: reveal(x), why: x.why };
+});
+on("POST", "/api/attempts/:id/finish", async ({ u, id }) => {
+  const t = await getAttempt(id, u), graded = t.questions.filter(x => x.type !== "note");
+  const max = graded.reduce((s, x) => s + x.points, 0), pts = graded.reduce((s, x) => s + (t.answers[x.id]?.ok ? x.points : 0), 0);
+  const score = max ? Math.round((100 * pts) / max) : 100;
+  await q("update attempts set finished=now(),points=$2,max_points=$3,score=$4 where id=$1 and finished is null", [id, pts, max, score]);
+  return { score, points: pts, max_points: max, review: review(t) };
+});
+on("DELETE", "/api/attempts/:id", async ({ u, id }) => {
+  const t = UUID.test(id) && (await one("select activity_id from attempts where id=$1", [id]));
+  if (!t) fail(404, "Deneme bulunamadı.");
+  await mine(t.activity_id, u);
+  await q("delete from attempts where id=$1", [id]);
+  return {};
+});
+
+/* rapor ve indirmeler */
+const finishedOf = id => q("select * from attempts where activity_id=$1 and finished is not null order by finished desc", [id]);
+on("GET", "/api/activities/:id/report", async ({ u, id }) => {
+  const a = await mine(id, u), all = await finishedOf(id);
+  const stats = a.questions.filter(x => x.type !== "note").map(x => {
+    const got = all.filter(t => t.answers[x.id]);
+    return { text: x.text, answered: got.length, right: got.filter(t => t.answers[x.id].ok).length };
+  });
+  return { title: a.title, stats, attempts: all.map(t => ({ id: t.id, name: t.name, guest: !t.user_id, score: t.score, points: t.points, max_points: t.max_points, started: t.started, finished: t.finished, review: review(t) })) };
+});
+on("GET", "/api/activities/:id/results.csv", async ({ res, u, id }) => {
+  const a = await mine(id, u), all = await finishedOf(id), qs = a.questions.filter(x => x.type !== "note");
+  const rows = [["Ad", "Üye mi", "Puan (100)", "Alınan", "Toplam", "Bitiş", ...qs.map((x, i) => `${i + 1}. ${x.text}`)]];
+  for (const t of all) rows.push([t.name, t.user_id ? "Evet" : "Misafir", t.score, t.points, t.max_points, new Date(t.finished).toLocaleString("tr-TR", { timeZone: "Europe/Istanbul" }), ...qs.map(x => (t.answers[x.id] ? (t.answers[x.id].ok ? "Doğru" : "Yanlış") : "-"))]);
+  res.writeHead(200, { "Content-Type": "text/csv; charset=utf-8", "Content-Disposition": fileName(a.title + " sonuçlar", "csv") });
+  res.end("\uFEFF" + rows.map(r => r.map(cell).join(";")).join("\r\n"));
+});
+on("GET", "/api/activities/:id/export.json", async ({ res, u, id }) => {
+  const a = await mine(id, u);
+  res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Content-Disposition": fileName(a.title, "json") });
+  res.end(JSON.stringify({ durak: 1, ...Object.fromEntries(COLS.map(c => [c, a[c]])) }, null, 2));
+});
+on("GET", "/api/activities/:id/paper", async ({ u, id }) => {
+  const a = await visible(id, u), owner = a.owner === u?.id;
+  if (!owner && !a.allow_download) fail(403, "Bu etkinlikte indirme kapalı.");
+  return { title: a.title, description: a.description, owner, questions: a.questions.filter(x => x.type !== "note").map(x => ({ ...forSolver(x), correct: owner ? reveal(x) : undefined })) };
+});
+
+/* video dosyaları */
+on("PUT", "/api/videos", async ({ req, u }) => {
+  mustUser(u);
+  let name; try { name = str(decodeURIComponent(req.headers["x-file-name"] || ""), 150); } catch { name = ""; }
+  const size = Number(req.headers["content-length"]) || 0;
+  if (size > MAX_VIDEO) fail(413, `Video en fazla ${MAX_VIDEO / CHUNK} MB olabilir.`);
+  await dropUnusedVideos(u.id);
+  const { used } = await one("select coalesce(sum(size),0)::int as used from videos where owner=$1", [u.id]);
+  if (used + size > MAX_TOTAL) fail(413, `Toplam ${MAX_TOTAL / CHUNK} MB video sınırın doldu.`);
+  let id, n = 0, total = 0, buf = Buffer.alloc(0);
+  const push = async part => { await q("insert into video_chunks values($1,$2,$3)", [id, n++, part]); };
+  try {
+    for await (const c of req) {
+      total += c.length;
+      if (total > MAX_VIDEO || used + total > MAX_TOTAL) fail(413, "Video çok büyük.");
+      buf = Buffer.concat([buf, c]);
+      if (!id && buf.length >= 12) {
+        const mime = buf.toString("latin1", 4, 8) === "ftyp" ? "video/mp4" : buf.readUInt32BE(0) === 0x1a45dfa3 ? "video/webm" : fail(415, "Yalnızca MP4 veya WebM video yüklenebilir.");
+        id = (await one("insert into videos(owner,name,mime) values($1,$2,$3) returning id", [u.id, name || "video", mime])).id;
+      }
+      while (id && buf.length >= CHUNK) { await push(buf.subarray(0, CHUNK)); buf = buf.subarray(CHUNK); }
+    }
+    if (!id) fail(400, "Dosya boş.");
+    if (buf.length) await push(buf);
+    await q("update videos set size=$2,ready=true where id=$1", [id, total]);
+    return { id, name };
+  } catch (e) { if (id) await q("delete from videos where id=$1", [id]); throw e; }
+});
+on("GET", "/video/:id", async ({ req, res, u, id, url }) => {
+  const v = UUID.test(id) && (await one("select * from videos where id=$1 and ready", [id]));
+  if (!v) fail(404, "Video bulunamadı.");
+  const save = url.searchParams.has("indir");
+  if (v.owner !== u?.id && !(await one(`select 1 from activities where video_type='file' and video_ref=$1 and visibility<>'draft' ${save ? "and allow_download" : ""}`, [id]))) fail(403, "Bu videoya erişimin yok.");
+  const head = { "Content-Type": v.mime, "Accept-Ranges": "bytes", "Cache-Control": "private, max-age=3600" };
+  if (save) head["Content-Disposition"] = fileName(v.name.replace(/\.\w+$/, ""), v.mime.slice(6));
+  const m = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || "");
+  let from = 0, to = v.size - 1;
+  if (m && (m[1] || m[2])) {
+    if (m[1]) { from = +m[1]; if (m[2]) to = Math.min(to, +m[2]); } else from = Math.max(0, v.size - +m[2]);
+    if (from > to) { res.writeHead(416, { "Content-Range": `bytes */${v.size}` }); return res.end(); }
+    head["Content-Range"] = `bytes ${from}-${to}/${v.size}`;
+  }
+  res.writeHead(m ? 206 : 200, { ...head, "Content-Length": to - from + 1 });
+  for (let n = Math.floor(from / CHUNK); n * CHUNK <= to && !res.destroyed; n++) {
+    const row = await one("select data from video_chunks where video_id=$1 and n=$2", [id, n]);
+    if (!row) return res.destroy();
+    const part = Buffer.from(row.data).subarray(Math.max(0, from - n * CHUNK), to - n * CHUNK + 1);
+    if (!res.write(part)) await new Promise(r => { const go = () => { res.off("drain", go); res.off("close", go); r(); }; res.on("drain", go); res.on("close", go); });
+  }
+  res.end();
+});
+
+/* ---------- sunucu ---------- */
+const FILES = { "/": ["index.html", "text/html"], "/app.js": ["app.js", "text/javascript"], "/style.css": ["style.css", "text/css"], "/ornek-karagoz.json": ["ornek-karagoz.json", "application/json"] };
+const CSP = "default-src 'self'; script-src 'self' https://www.youtube.com; frame-src https://www.youtube.com; img-src 'self' data: https://i.ytimg.com; style-src 'self' 'unsafe-inline'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'";
+
+http.createServer(async (req, res) => {
+  res.setHeader("Content-Security-Policy", CSP);
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+  const json = (code, data) => { res.writeHead(code, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" }); res.end(JSON.stringify(data)); };
+  try {
+    const url = new URL(req.url, "http://x");
+    const file = req.method === "GET" && Object.hasOwn(FILES, url.pathname) && FILES[url.pathname];
+    if (file) {
+      const body = await readFile(new URL("./public/" + file[0], import.meta.url));
+      res.writeHead(200, { "Content-Type": file[1] + "; charset=utf-8", "Cache-Control": "no-cache" });
+      return res.end(body);
+    }
+    if (req.method !== "GET" && req.headers.origin && new URL(req.headers.origin).host !== req.headers.host) fail(403, "İstek reddedildi.");
+    for (const r of routes) {
+      const m = r.method === req.method && r.re.exec(url.pathname);
+      if (!m) continue;
+      const b = req.method === "POST" || (req.method === "PUT" && url.pathname !== "/api/videos") ? await readBody(req) : {};
+      const out = await r.fn({ req, res, url, b, id: m[1], u: await userOf(req) });
+      if (!res.headersSent) json(200, out);
+      return;
+    }
+    fail(404, "Sayfa bulunamadı.");
+  } catch (e) {
+    if (!(e instanceof Fail)) console.error(e);
+    if (res.headersSent) return res.destroy();
+    if (!req.complete) res.setHeader("Connection", "close");
+    json(e.code >= 400 && e instanceof Fail ? e.code : 500, { error: e instanceof Fail ? e.message : "Sunucuda bir hata oldu. Tekrar dene." });
+  }
+}).listen(PORT, () => console.log(`Durak hazır: http://localhost:${PORT}`));
