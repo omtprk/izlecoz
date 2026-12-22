@@ -453,7 +453,7 @@ $("theme").onclick = () => { theme = theme === "dark" ? "light" : "dark"; try { 
 paint();
 
 /* ---------- yönlendirme ---------- */
-async function whoami() { const r = await api("GET", "/me"); me = r.user; if (!me) setToken(null); maxMb = r.maxVideoMb; mailOn = r.mailOn; categories = r.categories; if (r.unread > unread && lastMe) toast("Yeni bildirimin var."); unread = r.unread; lastMe = Date.now(); }
+async function whoami() { const r = await api("GET", "/me"); me = r.user; if (!me) setToken(null); maxMb = r.maxVideoMb; mailOn = r.mailOn; categories = r.categories || []; if (r.unread > unread && lastMe) toast("Yeni bildirimin var."); unread = r.unread || 0; lastMe = Date.now(); }
 const PAGES = [[/^\/$/, home], [/^\/giris$/, () => auth(false)], [/^\/kayit$/, () => auth(true)], [/^\/unuttum$/, forgot], [/^\/sifre-yenile\/([\w-]+)$/, reset], [/^\/dogrula\/([\w-]+)$/, verify], [/^\/yonetim$/, admin, 1], [/^\/iletisim$/, contact], [/^\/(hakkinda|yardim|gizlilik|kosullar)$/, info],
   [/^\/kesfet$/, explore], [/^\/etkinliklerim$/, mine, 1], [/^\/sonuclarim$/, results, 1], [/^\/hesap$/, account, 1],
   [/^\/e\/([\w-]+)$/, activity], [/^\/duzenle\/([\w-]+)$/, editor, 1], [/^\/rapor\/([\w-]+)$/, report, 1], [/^\/kagit\/([\w-]+)$/, paper]];
