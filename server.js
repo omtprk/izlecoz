@@ -19,6 +19,7 @@ const sha = s => createHash("sha256").update(s).digest("hex");
 const SITE = process.env.SITE_URL || `http://localhost:${PORT}/`;
 const MAIL_URL = process.env.MAIL_URL || "", MAIL_KEY = process.env.MAIL_KEY || "";
 const CATEGORIES = ["Türkçe", "Matematik", "Fen", "Sosyal bilgiler", "Yabancı dil", "Sanat ve müzik", "Teknoloji", "Diğer"];
+const MODES = ["practice", "first", "exam"];
 const ROLES = ["student", "teacher", "personal"];
 
 /* ---------- e-posta ve bildirim ---------- */
@@ -91,6 +92,8 @@ function cleanQuestion(x) {
     text: str(x.text, 1000), why: str(x.why, 1000)
   };
   if (type !== "note") out.points = Math.min(100, Math.max(1, Math.round(Number(x.points) || 1)));
+  // cevap süresi, saniye; 0 süresiz
+  if (type !== "note") { const s = Math.round(Number(x.limit) || 0); out.limit = s > 0 ? Math.min(3600, Math.max(5, s)) : 0; }
   if (type === "choice") {
     out.options = (Array.isArray(x.options) ? x.options : []).slice(0, 8).map(o => str(o, 300));
     out.answer = [...new Set(Array.isArray(x.answer) ? x.answer : [])].filter(i => Number.isInteger(i) && i >= 0 && i < out.options.length).sort((a, b) => a - b);
@@ -123,7 +126,9 @@ async function cleanActivity(b, userId) {
   }
   return a;
 }
-const forSolver = x => ({ id: x.id, type: x.type, time: x.time, text: x.text, options: x.options, points: x.points, multi: x.type === "choice" && x.answer.length > 1, ...(x.type === "note" ? { why: x.why } : {}) });
+// Sınavda ve süreli sorularda metin, soru açılana kadar gönderilmez.
+const stub = x => ({ id: x.id, type: x.type, time: x.time, points: x.points, limit: x.limit || 0, hidden: true });
+const forSolver = x => ({ id: x.id, limit: x.limit || 0, type: x.type, time: x.time, text: x.text, options: x.options, points: x.points, multi: x.type === "choice" && x.answer.length > 1, ...(x.type === "note" ? { why: x.why } : {}) });
 const norm = s => String(s).toLocaleLowerCase("tr").normalize("NFC").replace(/\s+/g, " ").trim().replace(/[.!?,;:]+$/, "");
 function isRight(x, v) {
   if (x.type === "note") return true;
@@ -134,7 +139,7 @@ const reveal = x => (x.type === "choice" ? x.answer.map(i => x.options[i]) : x.t
 const review = t => t.questions.filter(x => x.type !== "note").map(x => {
   const v = t.answers[x.id]?.v;
   return { id: x.id, text: x.text, points: x.points, right: !!t.answers[x.id]?.ok, correct: reveal(x), why: x.why,
-    given: v === undefined ? null : x.type === "choice" ? v.map(i => x.options[i]).join(", ") : v };
+    late: !!t.answers[x.id]?.late, given: v === undefined || v === null ? null : x.type === "choice" ? v.map(i => x.options[i]).join(", ") : v };
 });
 
 /* ---------- yardımcılar ---------- */
@@ -192,6 +197,15 @@ async function getAttempt(id, u) {
   if (!t || (t.user_id && t.user_id !== u?.id)) fail(404, "Deneme bulunamadı.");
   return t;
 }
+/* sınav: öğrencinin bu etkinlikteki sınav ödevi ve o ödevdeki tek denemesi */
+async function examFor(activity, u) {
+  if (u?.role !== "student") return null;
+  const e = await one("select s.id,s.round,s.due from assignments s join class_members m on m.class_id=s.class_id where s.activity_id=$1 and m.user_id=$2 and s.mode='exam' order by s.created desc limit 1", [activity, u.id]);
+  if (!e) return null;
+  const key = `${e.id}:${e.round}:${u.id}`;
+  return { key, due: e.due, over: !!e.due && new Date(e.due) < new Date(), attempt: await one("select * from attempts where exam_of=$1", [key]) };
+}
+const EXAM_KEY = "t.exam_of=s.id::text||':'||s.round||':'||t.user_id::text";
 const dropUnusedVideos = owner => q("delete from videos v where owner=$1 and created<now()-interval '1 day' and not exists(select 1 from activities a where a.video_type='file' and a.video_ref=v.id::text)", [owner]);
 const fileName = (title, ext) => `attachment; filename="izlecoz.${ext}"; filename*=UTF-8''${encodeURIComponent(title.replace(/[^\p{L}\p{N} _-]/gu, "").trim() || "izlecoz")}.${ext}`;
 const cell = v => { let s = String(v ?? ""); if (/^[=+\-@\t\r]/.test(s)) s = "'" + s; return `"${s.replaceAll('"', '""')}"`; };
@@ -351,11 +365,12 @@ on("POST", "/api/classes", async ({ u, b }) => {
 });
 on("GET", "/api/classes/:id", async ({ u, id }) => {
   const c = await myClass(id, u);
+  await closeExams("class_id", id);
   return { id: c.id, name: c.name, code: c.code,
     members: (await q("select u.id,u.name,u.email from class_members m join users u on u.id=m.user_id where m.class_id=$1 order by u.name", [id])).map(m => ({ ...m, email: mask(m.email) })),
-    homework: await q("select s.id,s.activity_id,s.due,a.title,a.visibility from assignments s join activities a on a.id=s.activity_id where s.class_id=$1 order by s.created", [id]),
-    scores: await q("select t.user_id,t.activity_id,max(t.score)::int as score,min(t.finished) as finished from attempts t join assignments s on s.activity_id=t.activity_id and s.class_id=$1 join class_members m on m.user_id=t.user_id and m.class_id=$1 where t.finished is not null group by 1,2", [id]),
-    available: await q("select id,title from activities a where owner=$1 and visibility<>'draft' and not exists(select 1 from assignments s where s.class_id=$2 and s.activity_id=a.id) order by updated desc", [u.id, id]) };
+    homework: await q("select s.id,s.activity_id,s.due,s.mode,a.title,a.visibility from assignments s join activities a on a.id=s.activity_id where s.class_id=$1 order by s.created", [id]),
+    scores: await q("select t.user_id,t.activity_id,count(t.finished)::int as tries,max(t.score)::int as best,(array_agg(t.score order by t.finished) filter (where t.finished is not null))[1] as first,min(t.finished) as finished,sum(t.away)::int as away from attempts t join assignments s on s.activity_id=t.activity_id and s.class_id=$1 join class_members m on m.user_id=t.user_id and m.class_id=$1 where not t.void and case when s.mode='exam' then t.exam_of=s.id::text||':'||s.round||':'||t.user_id::text else t.finished is not null end group by 1,2", [id]),
+    available: await q("select id,title,visibility from activities a where owner=$1 and visibility<>'draft' and not exists(select 1 from assignments s where s.class_id=$2 and s.activity_id=a.id) order by updated desc", [u.id, id]) };
 });
 on("PUT", "/api/classes/:id", async ({ u, b, id }) => { await myClass(id, u); await q("update classes set name=$1 where id=$2", [className(b), id]); return {}; });
 on("DELETE", "/api/classes/:id", async ({ u, id }) => { await myClass(id, u); await q("delete from classes where id=$1", [id]); return {}; });
@@ -381,16 +396,43 @@ on("POST", "/api/classes/:id/members", async ({ u, b, id }) => {
 });
 on("DELETE", "/api/classes/:id/members/:id", async ({ u, id, id2 }) => { await myClass(id, u); if (UUID.test(id2)) await q("delete from class_members where class_id=$1 and user_id=$2", [id, id2]); return {}; });
 on("POST", "/api/classes/:id/homework", async ({ u, b, id }) => {
-  const c = await myClass(id, u), a = await mine(str(b.activity, 40), u);
+  const c = await myClass(id, u), a = await mine(str(b.activity, 40), u), mode = MODES.includes(b.mode) ? b.mode : "practice";
   if (a.visibility === "draft") fail(400, "Taslak etkinlik ödev verilemez. Önce yayınla.");
   const due = /^\d{4}-\d\d-\d\d$/.test(b.due) ? new Date(b.due + "T23:59:59+03:00") : null;
   if (due && isNaN(due)) fail(400, "Geçerli bir tarih seç.");
-  const row = await one("insert into assignments(class_id,activity_id,due) values($1,$2,$3) on conflict do nothing returning id", [id, a.id, due ? due.toISOString() : null]);
+  if (mode === "exam") await examOnly(a, b.restrict);
+  const row = await one("insert into assignments(class_id,activity_id,due,mode) values($1,$2,$3,$4) on conflict do nothing returning id", [id, a.id, due ? due.toISOString() : null, mode]);
   if (!row) fail(409, "Bu etkinlik bu sınıfa zaten verilmiş.");
-  await q("insert into notifications(user_id,text,link) select user_id,$2,$3 from class_members where class_id=$1", [id, `Yeni ödev (${c.name}): ${a.title}`, "/odevlerim"]);
+  await q("insert into notifications(user_id,text,link) select user_id,$2,$3 from class_members where class_id=$1", [id, `${mode === "exam" ? "Yeni sınav" : "Yeni ödev"} (${c.name}): ${a.title}`, "/odevlerim"]);
   return row;
 });
+// Sınavın soruları önceden görülmesin diye etkinlik yalnızca ödev verilen sınıflara açık olmalı.
+async function examOnly(a, restrict) {
+  if (a.visibility === "class") return;
+  if (restrict !== true) fail(409, "Sınav olabilmesi için etkinlik yalnızca ödev verdiğin sınıflara açık olmalı.");
+  await q("update activities set visibility='class' where id=$1", [a.id]);
+}
+on("PUT", "/api/classes/:id/homework/:id", async ({ u, b, id, id2 }) => {
+  await myClass(id, u);
+  const s = UUID.test(id2) && (await one("select * from assignments where id=$1 and class_id=$2", [id2, id]));
+  if (!s || !MODES.includes(b.mode)) fail(404, "Ödev bulunamadı.");
+  if (s.mode === b.mode) return {};
+  if (b.mode === "exam") await examOnly(await mine(s.activity_id, u), b.restrict);
+  await q("update assignments set mode=$1,round=round+$2 where id=$3", [b.mode, b.mode === "exam" ? 1 : 0, id2]);
+  return {};
+});
+on("POST", "/api/classes/:id/again", async ({ u, b, id }) => {
+  const c = await myClass(id, u);
+  if (!UUID.test(b.user) || !UUID.test(b.homework)) fail(400, "Geçersiz istek.");
+  const row = await one(`update attempts t set void=true,exam_of=null from assignments s join activities a on a.id=s.activity_id where s.id=$1 and s.class_id=$2 and t.user_id=$3 and ${EXAM_KEY} returning a.title`, [b.homework, id, b.user]);
+  if (!row) fail(404, "Bu öğrencinin sınav denemesi yok.");
+  await notify(b.user, `“${row.title}” sınavı için yeniden hak verildi (${c.name}).`, "/odevlerim");
+  return {};
+});
 on("DELETE", "/api/classes/:id/homework/:id", async ({ u, id, id2 }) => { await myClass(id, u); if (UUID.test(id2)) await q("delete from assignments where id=$1 and class_id=$2", [id2, id]); return {}; });
+async function closeMine(u) {
+  for (const t of await q(`select t.* from attempts t join assignments s on ${EXAM_KEY} where t.user_id=$1 and s.mode='exam' and s.due<now() and t.finished is null and not t.void`, [mustUser(u).id])) await finishAttempt(t, true);
+}
 on("POST", "/api/join", async ({ u, b }) => {
   if (mustUser(u).role !== "student") fail(403, "Sınıfa yalnızca öğrenci hesapları katılabilir.");
   guard("kod:" + u.id);
@@ -399,12 +441,13 @@ on("POST", "/api/join", async ({ u, b }) => {
   return { name: c.name, joined: await join(c, u) };
 });
 on("POST", "/api/classes/:id/leave", async ({ u, id }) => { mustUser(u); if (UUID.test(id)) await q("delete from class_members where class_id=$1 and user_id=$2", [id, u.id]); return {}; });
-on("GET", "/api/homework", async ({ u }) => ({
+on("GET", "/api/homework", async ({ u }) => (await closeMine(u), {
   classes: await q("select c.id,c.name,t.name as teacher from class_members m join classes c on c.id=m.class_id join users t on t.id=c.teacher where m.user_id=$1 order by c.name", [mustUser(u).id]),
-  items: await q(`select s.id,s.activity_id,s.due,a.title,jsonb_array_length(a.questions) as question_count,c.name as class_name,
-    (select max(score)::int from attempts t where t.activity_id=a.id and t.user_id=$1 and finished is not null) as score,
-    (select min(finished) from attempts t where t.activity_id=a.id and t.user_id=$1 and finished is not null) as finished
+  items: await q(`select s.id,s.activity_id,s.due,s.mode,a.title,jsonb_array_length(a.questions) as question_count,c.name as class_name,
+    exists(select 1 from jsonb_array_elements(a.questions) x where coalesce((x->>'limit')::int,0)>0) as timed,r.*
     from assignments s join class_members m on m.class_id=s.class_id and m.user_id=$1 join classes c on c.id=s.class_id join activities a on a.id=s.activity_id
+    cross join lateral (select count(t.finished)::int as tries,count(*)::int as started,max(t.score)::int as best,(array_agg(t.score order by t.finished) filter (where t.finished is not null))[1] as first,min(t.finished) as finished
+      from attempts t where t.activity_id=a.id and t.user_id=$1 and not t.void and case when s.mode='exam' then t.exam_of=s.id::text||':'||s.round||':'||t.user_id::text else true end) r
     where a.visibility<>'draft' order by s.due nulls last,s.created desc`, [u.id])
 }));
 on("POST", "/api/admin/messages/:id", async ({ u, id }) => { mustAdmin(u); if (UUID.test(id)) await q("update messages set done=not done where id=$1", [id]); return {}; });
@@ -424,7 +467,8 @@ on("POST", "/api/delete-account", async ({ u, b }) => {
 
 const CARD = "a.category,a.id,a.title,a.description,a.video_type,a.video_ref,a.visibility,a.updated,jsonb_array_length(a.questions) as question_count,u.name as owner_name,(u.role='teacher' and u.teacher_status='approved') as owner_ok";
 on("GET", "/api/explore", ({ u }) => q(`select ${CARD},(select count(*)::int from attempts t where t.activity_id=a.id and finished is not null) as attempt_count,
-  exists(select 1 from favorites f where f.activity_id=a.id and f.user_id=$1::uuid) as fav
+  exists(select 1 from favorites f where f.activity_id=a.id and f.user_id=$1::uuid) as fav,
+  (select max(score)::int from attempts t where t.activity_id=a.id and t.user_id=$1::uuid and finished is not null and not void) as my_score
   from activities a join users u on u.id=a.owner where visibility='public' order by a.updated desc limit 300`, [u?.id || null]));
 on("GET", "/api/mine", ({ u }) => q(`select ${CARD},(select count(*)::int from attempts t where t.activity_id=a.id and finished is not null) as attempt_count from activities a join users u on u.id=a.owner where a.owner=$1 order by a.updated desc`, [mustUser(u).id]));
 on("GET", "/api/my-results", ({ u }) => q("select t.id,t.activity_id,t.score,t.points,t.max_points,t.finished,a.title from attempts t join activities a on a.id=t.activity_id where t.user_id=$1 and finished is not null order by finished desc limit 300", [mustUser(u).id]));
@@ -437,13 +481,15 @@ on("POST", "/api/activities", async ({ u, b }) => {
   return { id };
 });
 on("GET", "/api/activities/:id", async ({ u, id }) => {
-  const a = await visible(id, u), owner = a.owner === u?.id;
-  return { id: a.id, title: a.title, description: a.description, category: a.category, owner_name: a.owner_name, owner_ok: a.owner_ok, video_type: a.video_type, video_ref: a.video_ref, visibility: a.visibility,
-    allow_download: a.allow_download, no_seek: a.no_seek, question_count: a.questions.length, owner, admin: !!u?.admin, questions: owner ? a.questions : undefined };
+  const a = await visible(id, u), owner = a.owner === u?.id, e = owner ? null : await examFor(id, u);
+  const my = u && (await one("select count(*)::int as tries,max(score)::int as best from attempts where activity_id=$1 and user_id=$2 and finished is not null and not void", [id, u.id]));
+  return { my: my || { tries: 0, best: null }, timed: a.questions.some(x => x.limit), exam: e && { due: e.due, over: e.over, started: !!e.attempt, finished: !!e.attempt?.finished, score: e.attempt?.score ?? null }, id: a.id, title: a.title, description: a.description, category: a.category, owner_name: a.owner_name, owner_ok: a.owner_ok, video_type: a.video_type, video_ref: a.video_ref, visibility: a.visibility,
+    allow_download: a.allow_download && !e, no_seek: a.no_seek, question_count: a.questions.length, owner, admin: !!u?.admin, questions: owner ? a.questions : undefined };
 });
 on("PUT", "/api/activities/:id", async ({ u, b, id }) => {
   mustCreator(u); await mine(id, u);
   const a = await cleanActivity(b, u.id);
+  if (a.visibility !== "class" && (await one("select 1 as x from assignments where activity_id=$1 and mode='exam'", [id]))) fail(400, "Bu etkinlik sınav olarak verildi. “Yalnızca ödev verdiğim sınıflar” olarak kalmalı.");
   await q(`update activities set updated=now(),${COLS.map((c, i) => `${c}=$${i + 2}`)} where id=$1`, [id, ...vals(a)]);
   await dropUnusedVideos(u.id);
   return a;
@@ -461,36 +507,66 @@ on("POST", "/api/activities/:id/start", async ({ u, b, id }) => {
   const a = await visible(id, u), name = u?.name || str(b.name, 60);
   if (!name) fail(400, "Adını yaz.");
   if (!a.questions.length || !a.video_ref) fail(400, "Bu etkinlik henüz hazır değil.");
-  const t = await one("insert into attempts(activity_id,user_id,name,questions) values($1,$2,$3,$4) returning id", [id, u?.id || null, name, JSON.stringify(a.questions)]);
-  return { attempt: t.id, questions: a.questions.map(forSolver) };
+  const e = a.owner === u?.id ? null : await examFor(id, u);
+  if (e?.attempt?.finished) fail(403, "Bu sınavı tamamladın. Tek hakkın vardı.");
+  if (e?.over) fail(403, "Bu sınavın süresi doldu.");
+  let t = e?.attempt || (await one("insert into attempts(activity_id,user_id,name,questions,exam,exam_of) values($1,$2,$3,$4,$5,$6) on conflict do nothing returning *", [id, u?.id || null, name, JSON.stringify(a.questions), !!e, e?.key || null]));
+  t ||= await one("select * from attempts where exam_of=$1", [e.key]);
+  return { attempt: t.id, exam: t.exam, done: Object.keys(t.answers), questions: t.questions.map(x => ((t.exam || x.limit) && x.type !== "note" ? stub(x) : forSolver(x))) };
 });
+const openCheck = t => { if (t.void || t.finished) fail(409, "Bu deneme kapanmış."); };
+// Soruyu açar ve süresini başlatır. Yeniden açmak süreyi sıfırlamaz.
+on("POST", "/api/attempts/:id/open", async ({ u, b, id }) => {
+  const t = await getAttempt(id, u), i = t.questions.findIndex(y => y.id === b.question), x = t.questions[i] || fail(404, "Soru bulunamadı.");
+  openCheck(t);
+  if (t.exam && t.questions.slice(0, i).some(y => !t.answers[y.id])) fail(409, "Önce önceki soruyu cevapla.");
+  const row = await one("update attempts set opened=jsonb_build_object($2::text,$3::float8)||opened where id=$1 returning opened", [id, x.id, Date.now()]);
+  return { ...forSolver(x), left: x.limit ? Math.max(0, x.limit - (Date.now() - row.opened[x.id]) / 1000) : null };
+});
+on("POST", "/api/attempts/:id/away", async ({ u, id }) => { const t = await getAttempt(id, u); if (t.exam && !t.finished) await q("update attempts set away=away+1 where id=$1", [id]); return {}; });
 on("POST", "/api/attempts/:id/answer", async ({ u, b, id }) => {
   const t = await getAttempt(id, u), x = t.questions.find(y => y.id === b.question) || fail(404, "Soru bulunamadı.");
+  openCheck(t);
+  if ((x.limit || t.exam) && x.type !== "note" && !t.opened[x.id]) fail(400, "Önce soruyu aç.");
+  // İnternet gecikmesi için 3 saniye pay
+  const late = !!x.limit && Date.now() > t.opened[x.id] + (x.limit + 3) * 1000, empty = late || (!!x.limit && b.timeout === true);
   let v = null;
-  if (x.type === "text") { v = str(b.value, 500); if (!v) fail(400, "Bir cevap yaz."); }
+  if (x.type === "text") { v = str(b.value, 500); if (!v && !empty) fail(400, "Bir cevap yaz."); }
   if (x.type === "choice") {
     v = [...new Set(Array.isArray(b.value) ? b.value : [])].filter(i => Number.isInteger(i) && x.options[i] !== undefined).sort((m, n) => m - n);
-    if (!v.length) fail(400, "Bir şık seç.");
+    if (!v.length && !empty) fail(400, "Bir şık seç.");
   }
-  const ok = isRight(x, v);
-  const done = await one("update attempts set answers=answers||$2::jsonb where id=$1 and finished is null and not jsonb_exists(answers,$3) returning id", [id, JSON.stringify({ [x.id]: { v, ok } }), x.id]);
+  if (late || (x.type !== "note" && !v.length)) v = null;
+  const ok = v === null && x.type !== "note" ? false : isRight(x, v);
+  const done = await one("update attempts set answers=answers||$2::jsonb where id=$1 and finished is null and not jsonb_exists(answers,$3) returning id", [id, JSON.stringify({ [x.id]: { v, ok, ...(v === null && x.type !== "note" ? { late: true } : {}) } }), x.id]);
   if (!done) fail(409, "Bu soru zaten cevaplandı.");
-  return { ok, answer: x.answer, correct: reveal(x), why: x.why };
+  if (t.exam) return { exam: true, late: v === null && x.type !== "note" };
+  return { ok, late: v === null && x.type !== "note", answer: x.answer || [], correct: reveal(x), why: x.why };
 });
 on("POST", "/api/attempts/:id/finish", async ({ u, id }) => {
-  const t = await getAttempt(id, u), graded = t.questions.filter(x => x.type !== "note");
+  const t = await getAttempt(id, u);
+  if (t.void) fail(409, "Bu deneme kapanmış.");
+  if (t.exam && !t.finished && t.questions.some(x => !t.answers[x.id])) fail(400, "Önce bütün soruları cevapla.");
+  return finishAttempt(t);
+});
+async function finishAttempt(t, quiet) {
+  const id = t.id, graded = t.questions.filter(x => x.type !== "note");
   const max = graded.reduce((s, x) => s + x.points, 0), pts = graded.reduce((s, x) => s + (t.answers[x.id]?.ok ? x.points : 0), 0);
   const score = max ? Math.round((100 * pts) / max) : 100;
   const first = await one("update attempts set finished=now(),points=$2,max_points=$3,score=$4 where id=$1 and finished is null returning 1 as x", [id, pts, max, score]);
   const o = first && (await one("select u.id,u.email,u.verified,u.notify_mail,a.title from activities a join users u on u.id=a.owner where a.id=$1", [t.activity_id]));
-  if (o && o.id !== t.user_id) {
+  if (o && !quiet && o.id !== t.user_id) {
     const cls = t.user_id ? await q("select c.name from class_members m join classes c on c.id=m.class_id where m.user_id=$1 and c.teacher=$2 order by c.name", [t.user_id, o.id]) : [];
     const text = `${t.name}${cls.length ? ` (${cls.map(c => c.name).join(", ")})` : ""}, “${o.title}” etkinliğini bitirdi: ${score} puan.`, link = "/rapor/" + t.activity_id;
     await notify(o.id, text, link);
     if (o.verified && o.notify_mail) await mail(o.email, "Yeni sonuç geldi", text, link, "Raporu aç", 50);
   }
-  return { score, points: pts, max_points: max, review: review(t) };
-});
+  return { score, points: pts, max_points: max, exam: t.exam, review: t.exam ? [] : review(t) };
+}
+// Son günü geçen sınavlarda yarım kalanları cevaplandığı kadarıyla kapatır.
+async function closeExams(column, value) {
+  for (const t of await q(`select t.* from assignments s join attempts t on ${EXAM_KEY} where s.${column}=$1 and s.mode='exam' and s.due<now() and t.finished is null and not t.void`, [value])) await finishAttempt(t, true);
+}
 on("DELETE", "/api/attempts/:id", async ({ u, id }) => {
   const t = UUID.test(id) && (await one("select activity_id from attempts where id=$1", [id]));
   if (!t) fail(404, "Deneme bulunamadı.");
@@ -503,12 +579,13 @@ on("DELETE", "/api/attempts/:id", async ({ u, id }) => {
 // classes: çözen kişi etkinlik sahibinin hangi sınıflarındaysa onların adları
 const finishedOf = id => q("select t.*,coalesce((select jsonb_agg(c.name order by c.name) from class_members m join classes c on c.id=m.class_id where m.user_id=t.user_id and c.teacher=a.owner),'[]'::jsonb) as classes from attempts t join activities a on a.id=t.activity_id where t.activity_id=$1 and t.finished is not null order by t.finished desc", [id]);
 on("GET", "/api/activities/:id/report", async ({ u, id }) => {
+  await mine(id, u); await closeExams("activity_id", id);
   const a = await mine(id, u), all = await finishedOf(id);
   const stats = a.questions.filter(x => x.type !== "note").map(x => {
     const got = all.filter(t => t.answers[x.id]);
     return { text: x.text, answered: got.length, right: got.filter(t => t.answers[x.id].ok).length };
   });
-  return { title: a.title, stats, attempts: all.map(t => ({ id: t.id, name: t.name, classes: t.classes, guest: !t.user_id, score: t.score, points: t.points, max_points: t.max_points, started: t.started, finished: t.finished, review: review(t) })) };
+  return { title: a.title, stats, attempts: all.map(t => ({ id: t.id, name: t.name, classes: t.classes, exam: t.exam, void: t.void, away: t.away, guest: !t.user_id, score: t.score, points: t.points, max_points: t.max_points, started: t.started, finished: t.finished, review: review(t) })) };
 });
 on("GET", "/api/activities/:id/results.csv", async ({ res, u, id }) => {
   const a = await mine(id, u), all = await finishedOf(id), qs = a.questions.filter(x => x.type !== "note");
@@ -524,7 +601,7 @@ on("GET", "/api/activities/:id/export.json", async ({ res, u, id }) => {
 });
 on("GET", "/api/activities/:id/paper", async ({ u, id }) => {
   const a = await visible(id, u), owner = a.owner === u?.id;
-  if (!owner && !a.allow_download) fail(403, "Bu etkinlikte indirme kapalı.");
+  if (!owner && (!a.allow_download || (await examFor(id, u)))) fail(403, "Bu etkinlikte indirme kapalı.");
   return { title: a.title, description: a.description, owner, questions: a.questions.filter(x => x.type !== "note").map(x => ({ ...forSolver(x), correct: owner ? reveal(x) : undefined })) };
 });
 

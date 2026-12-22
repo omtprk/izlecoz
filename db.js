@@ -91,6 +91,13 @@ const SCHEMA = [
     add column if not exists school text not null default '', add column if not exists branch text not null default '',
     add column if not exists teacher_note text not null default '', add column if not exists applied timestamptz`,
   `update users set teacher_status='pending' where role='teacher' and teacher_status=''`,
+  // mode: practice (en yüksek puan), first (ilk puan), exam (tek hak). round: sınav yeniden başlatılınca artar.
+  `alter table assignments add column if not exists mode text not null default 'practice', add column if not exists round int not null default 1`,
+  // exam_of: sınav denemesinin benzersiz anahtarı; void: öğretmen yeniden hak verdi, sayılmaz
+  `alter table attempts add column if not exists exam_of text unique, add column if not exists exam boolean not null default false,
+    add column if not exists void boolean not null default false, add column if not exists opened jsonb not null default '{}',
+    add column if not exists away int not null default 0`,
+  `create index if not exists attempts_user on attempts(user_id, activity_id)`,
   `create index if not exists members_user on class_members(user_id)`,
   `create index if not exists assignments_activity on assignments(activity_id)`,
   `create index if not exists users_name on users(name_key)`,

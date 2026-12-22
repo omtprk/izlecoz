@@ -110,3 +110,7 @@ dialog .row{margin:18px 0 0}
 .task>div{flex:1 1 220px}.task p{margin:0}
 .tag.late{background:var(--nobg);color:var(--no)}.tag.cls{background:#ffcb2e;color:#1c1a17;margin-right:4px}
 .book th{min-width:120px;font-size:14px}.book th:first-child{min-width:150px}
+.cover.solid{background:var(--tint);color:var(--ink);place-items:center;font-size:20px;border:1.5px solid var(--line)}
+.track b.done{background:var(--ink)}
+.clock b{font-size:34px;line-height:1.1;font-variant-numeric:tabular-nums}.clock.hurry b{color:var(--no)}.clock.hurry .meter i{background:var(--no)}
+.small{font-size:14px;min-height:36px;padding:4px 0}
