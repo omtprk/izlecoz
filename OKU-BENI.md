@@ -17,7 +17,7 @@ Veriler `veri` klasöründe durur. Yedek almak için siteyi durdurup bu klasör�
 ## Canlı site
 
 - Sayfalar: GitHub Pages, bu deponun `docs` klasöründen yayınlanır. `docs` değişip gönderilince site kendiliğinden güncellenir.
-- Üyelik, puanlama ve veriler: Neon'daki `durak` projesi (Functions + Postgres).
+- Üyelik, puanlama ve veriler: Neon'daki `durak` adlı proje (sitenin ilk adı; ziyaretçiler görmez).
 - `server.js`, `db.js` ya da `neon.js` değişirse `neon.js` yeniden paketlenip `canli/sunucu.mjs` olarak gönderilmeli,
   `canli/baslatici.mjs` içindeki commit ve SHA-256 değeri güncellenip Neon'a yeniden yüklenmelidir.
 - Ayarlar Neon'daki fonksiyonun ortam değişkenlerindedir: `ADMIN_EMAIL`, `MAX_VIDEO_MB`, `MAX_USER_MB`, `MAX_ALL_MB`.
