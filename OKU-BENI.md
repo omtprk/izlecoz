@@ -14,26 +14,14 @@ Videoya soru ekleme, çözme ve puanlama sitesi.
 
 Veriler `veri` klasöründe durur. Yedek almak için siteyi durdurup bu klasörü kopyala.
 
-## İnternete aç (Render + Neon)
+## Canlı site
 
-1. neon.com'da bir proje aç ve bağlantı adresini (`postgresql://...`) kopyala.
-2. Bu klasörü bir GitHub deposuna yükle. `node_modules` ve `veri` yüklenmez.
-3. render.com'da New > Web Service ile depoyu seç.
-   - Build Command: `npm install`
-   - Start Command: `npm start`
-4. Environment bölümüne şunları ekle:
-
-| Ad | Değer |
-| --- | --- |
-| `DATABASE_URL` | Neon'dan kopyaladığın adres (kimseyle paylaşma) |
-| `ADMIN_EMAIL` | Senin e-postan. Herkesin etkinliğini silebilirsin |
-| `MAX_VIDEO_MB` | İsteğe bağlı, tek video sınırı (varsayılan 60) |
-| `MAX_USER_MB` | İsteğe bağlı, üye başına video sınırı (varsayılan 200) |
-
-`DATABASE_URL` eklemezsen site açılır ama Render yeniden başlayınca bütün veriler silinir.
-
-Site açılır açılmaz `ADMIN_EMAIL` adresiyle ilk sen üye ol. E-postalar doğrulanmadığı için
-o adresle üye olan ilk kişi yönetici olur.
+- Sayfalar: GitHub Pages, bu deponun `docs` klasöründen yayınlanır. `docs` değişip gönderilince site kendiliğinden güncellenir.
+- Üyelik, puanlama ve veriler: Neon'daki `durak` projesi (Functions + Postgres).
+- `server.js`, `db.js` ya da `neon.js` değişirse `neon.js` yeniden paketlenip `canli/sunucu.mjs` olarak gönderilmeli,
+  `canli/baslatici.mjs` içindeki commit ve SHA-256 değeri güncellenip Neon'a yeniden yüklenmelidir.
+- Ayarlar Neon'daki fonksiyonun ortam değişkenlerindedir: `ADMIN_EMAIL`, `MAX_VIDEO_MB`, `MAX_USER_MB`, `MAX_ALL_MB`.
+- E-postalar doğrulanmaz. `ADMIN_EMAIL` adresiyle üye olan ilk kişi yönetici olur.
 
 ## Şifresini unutan üye
 

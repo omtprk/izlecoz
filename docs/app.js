@@ -1,7 +1,7 @@
 /* ---------- temel ---------- */
 const $ = id => document.getElementById(id);
 const app = $("app");
-const API = location.hostname.endsWith("github.io") ? "@@API@@" : ""; // canlı sitede sunucu adresi
+const API = location.hostname.endsWith("github.io") ? "https://br-late-tooth-bhf2p12s-durak.compute.c-10.eu-central-1.aws.neon.tech" : ""; // canlı sitede sunucu adresi
 let token = null;
 try { token = localStorage.getItem("durak"); } catch {}
 function setToken(t) { token = t; try { t ? localStorage.setItem("durak", t) : localStorage.removeItem("durak"); } catch {} }
