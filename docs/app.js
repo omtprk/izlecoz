@@ -68,12 +68,14 @@ async function bell() {
   if (unread) { await api("POST", "/notifications", {}); unread = 0; nav(); }
   await d;
 }
-const VIS = { draft: "Taslak", link: "Bağlantıyla açık", public: "Herkese açık" };
+const HOME = () => (me?.role === "student" ? "/odevlerim" : "/etkinliklerim");
+const ROLE = { student: "Öğrenci", teacher: "Öğretmen", personal: "Bireysel" };
+const VIS = { draft: "Taslak", class: "Sınıfa özel", link: "Bağlantıyla açık", public: "Herkese açık" };
 
 function nav() {
   const now = location.hash.slice(1) || "/", a = (p, t) => h("a", { href: "#" + p, "aria-current": now === p ? "page" : null }, t);
   $("bar").replaceChildren(h("div", null, h("a", { className: "brand", href: "#/" }, "İzleçöz"), a("/kesfet", "Keşfet"),
-    me ? [a("/etkinliklerim", "Etkinliklerim"), a("/sonuclarim", "Sonuçlarım"), h("button", { type: "button", className: "bell", onclick: run(bell) }, "Bildirimler", unread > 0 && h("i", null, unread)), a("/hesap", "Hesabım")] : [a("/giris", "Giriş yap"), a("/kayit", "Üye ol")]));
+    me ? [me.role === "student" ? a("/odevlerim", "Ödevlerim") : a("/etkinliklerim", "Etkinliklerim"), me.role === "teacher" && a("/siniflarim", "Sınıflarım"), a("/sonuclarim", "Sonuçlarım"), h("button", { type: "button", className: "bell", onclick: run(bell) }, "Bildirimler", unread > 0 && h("i", null, unread)), a("/hesap", "Hesabım")] : [a("/giris", "Giriş yap"), a("/kayit", "Üye ol")]));
 }
 
 /* ---------- oynatıcı ---------- */
@@ -122,7 +124,7 @@ function cards(list, extra) {
     h("div", { className: "pad" }, h("h3", null, a.title), h("p", { className: "soft" }, `${a.category ? a.category + " · " : ""}${a.question_count} soru · ${a.owner_name}`), extra?.(a)))));
 }
 function home() {
-  if (me) return go("/etkinliklerim");
+  if (me) return go(HOME());
   const latest = h("section");
   app.replaceChildren(
     h("section", { className: "hero" }, h("div", null,
@@ -142,10 +144,11 @@ function auth(signup) {
     await whoami();
     if (signup) setTimeout(welcome, 400);
     const back = sessionStorage.getItem("back"); sessionStorage.removeItem("back");
-    go(back || "/etkinliklerim");
+    go(back || HOME());
   }) },
     h("h1", null, signup ? "Üye ol" : "Giriş yap"),
-    signup && field("Adın", h("input", { name: "name", required: true, maxLength: 60, autocomplete: "name" })),
+    signup && h("fieldset", { className: "roles" }, h("legend", null, "Hesap türün"), [["student", "Öğrenci", "Ödevlerini ve Keşfet'teki etkinlikleri çöz."], ["teacher", "Öğretmen", "Etkinlik hazırla, sınıf kur, ödev ver."], ["personal", "Bireysel", "Kendin için hazırla ve çöz."]].map(([v, t, d]) => h("label", { className: "opt" }, h("input", { type: "radio", name: "role", value: v, required: true }), h("span", null, h("b", null, t), h("br"), d)))),
+    signup && field("Adın ve soyadın", h("input", { name: "name", required: true, maxLength: 60, autocomplete: "name" })),
     field("E-posta", h("input", { name: "email", type: "email", required: true, autocomplete: "email" })),
     field(signup ? "Şifre (en az 8 karakter)" : "Şifre", h("input", { name: "password", type: "password", required: true, minLength: signup ? 8 : 1, autocomplete: signup ? "new-password" : "current-password" })),
     check("Şifreyi göster", false, v => (f.password.type = v ? "text" : "password")),
@@ -155,7 +158,13 @@ function auth(signup) {
 }
 const sampleActivity = async () => go("/duzenle/" + (await api("POST", "/activities", await (await fetch("ornek-karagoz.json")).json())).id);
 async function welcome() {
-  const v = await modal(`Hoş geldin, ${me.name}!`, h("p", null, "Hesabın hazır. Nereden başlamak istersin?" + (mailOn ? " E-postana bir doğrulama bağlantısı da gönderdik." : "")), [["Hazır örneği incele", "ornek", "main"], ["Boş etkinlik kur", "yeni"], ["Sonra", ""]]);
+  const mailed = mailOn ? " E-postana bir doğrulama bağlantısı da gönderdik." : "";
+  if (me.role === "student") return modal(`Hoş geldin, ${me.name}!`, h("p", null, "Öğretmenin sana bir sınıf kodu verdiyse bu sayfadan katıl. Vermediyse Keşfet'teki etkinlikleri çözebilirsin." + mailed));
+  if (me.role === "teacher") {
+    if (await modal(`Hoş geldin, ${me.name}!`, h("p", null, "Önce sınıfını kurabilir ya da ilk etkinliğini hazırlayabilirsin." + mailed), [["Sınıf kur", true, "main"], ["Sonra", false]])) go("/siniflarim");
+    return;
+  }
+  const v = await modal(`Hoş geldin, ${me.name}!`, h("p", null, "Hesabın hazır. Nereden başlamak istersin?" + mailed), [["Hazır örneği incele", "ornek", "main"], ["Boş etkinlik kur", "yeni"], ["Sonra", ""]]);
   if (v) await run(async () => (v === "ornek" ? sampleActivity() : go("/duzenle/" + (await api("POST", "/activities", { title: "Yeni etkinlik" })).id)))();
 }
 function forgot() {
@@ -166,21 +175,69 @@ function forgot() {
   app.replaceChildren(f);
 }
 function reset(t) {
-  const f = h("form", { className: "narrow", onsubmit: run(async () => { setToken((await api("POST", "/reset", { token: t, password: f.password.value })).token); await whoami(); toast("Şifren yenilendi."); go("/etkinliklerim"); }) },
+  const f = h("form", { className: "narrow", onsubmit: run(async () => { setToken((await api("POST", "/reset", { token: t, password: f.password.value })).token); await whoami(); toast("Şifren yenilendi."); go(HOME()); }) },
     h("h1", null, "Yeni şifre belirle"), field("Yeni şifre (en az 8 karakter)", h("input", { name: "password", type: "password", required: true, minLength: 8, autocomplete: "new-password" })), check("Şifreyi göster", false, v => (f.password.type = v ? "text" : "password")), h("button", { className: "main" }, "Kaydet ve giriş yap"));
   app.replaceChildren(f);
 }
 async function verify(t) {
   await api("POST", "/verify", { token: t }); await whoami(); nav();
-  app.replaceChildren(h("div", { className: "narrow" }, h("h1", null, "E-postan doğrulandı"), h("p", null, "Teşekkürler, artık her şey hazır."), link(me ? "#/etkinliklerim" : "#/giris", me ? "Etkinliklerime git" : "Giriş yap", "btn main")));
+  app.replaceChildren(h("div", { className: "narrow" }, h("h1", null, "E-postan doğrulandı"), h("p", null, "Teşekkürler, artık her şey hazır."), link(me ? "#" + HOME() : "#/giris", me ? "Devam et" : "Giriş yap", "btn main")));
 }
 async function explore() {
   const all = await api("GET", "/explore"), out = h("div"), low = s => s.toLocaleLowerCase("tr");
-  const draw = () => { const v = find.value, l = all.filter(a => (!cat.value || a.category === cat.value) && (order.value !== "fav" || a.fav) && low(a.title + " " + a.description + " " + a.owner_name).includes(low(v.trim()))).sort((a, b) => (order.value === "top" ? b.attempt_count - a.attempt_count : 0)); out.replaceChildren(l.length ? cards(l, a => [h("p", { className: "soft" }, `${a.attempt_count} kez çözüldü`), me && h("div", { className: "row" }, h("button", { className: "plain", "aria-pressed": String(a.fav), onclick: run(async () => { a.fav = (await api("POST", `/activities/${a.id}/favorite`, {})).fav; toast(a.fav ? "Kaydedilenlere eklendi." : "Kaydedilenlerden çıkarıldı."); draw(); }) }, a.fav ? "Kaydedildi ✓" : "Kaydet"))]) : h("p", null, all.length ? "Aramana uyan etkinlik yok." : "Henüz herkese açık etkinlik yok. İlkini sen yayınlayabilirsin.")); };
+  const draw = () => { const v = find.value, l = all.filter(a => (!cat.value || a.category === cat.value) && (order.value !== "fav" || a.fav) && low(a.title + " " + a.description + " " + a.owner_name).includes(low(v.trim()))).sort((a, b) => (order.value === "top" ? b.attempt_count - a.attempt_count : 0)); out.replaceChildren(l.length ? cards(l, a => [h("p", { className: "soft" }, `${a.attempt_count} kez çözüldü`), me && h("div", { className: "row" }, h("button", { className: "plain", "aria-pressed": String(a.fav), onclick: run(async () => { a.fav = (await api("POST", `/activities/${a.id}/favorite`, {})).fav; toast(a.fav ? "Kaydedilenlere eklendi." : "Kaydedilenlerden çıkarıldı."); draw(); }) }, a.fav ? "Kaydedildi ✓" : "Kaydet"))]) : h("p", null, all.length ? "Aramana uyan etkinlik yok." : "Henüz herkese açık etkinlik yok.")); };
   const pick = (...o) => h("select", { onchange: () => draw() }, o.map(([v, t]) => h("option", { value: v }, t)));
   const find = h("input", { type: "search", id: "search", oninput: () => draw() }), cat = pick(["", "Hepsi"], ...categories.map(c => [c, c])), order = pick(["new", "En yeni"], ["top", "En çok çözülen"], ...(me ? [["fav", "Kaydettiklerim"]] : []));
   app.replaceChildren(h("h1", null, "Keşfet"), h("div", { className: "filters" }, field("Etkinlik ara", find), field("Kategori", cat), field("Göster", order)), out);
   draw();
+}
+const verifyBanner = () => (mailOn && !me.verified ? [h("div", { className: "banner" }, `${me.email} adresini henüz doğrulamadın.`, h("button", { onclick: run(async () => { await api("POST", "/resend", {}); toast("Doğrulama maili gönderildi."); }) }, "Maili tekrar gönder"))] : []);
+
+/* ---------- sınıflar ve ödevler ---------- */
+const day = d => new Date(d).toLocaleDateString("tr-TR", { day: "numeric", month: "long", year: "numeric" });
+async function homework() {
+  const d = await api("GET", "/homework"), now = Date.now();
+  const todo = d.items.filter(x => !x.finished), done = d.items.filter(x => x.finished);
+  const row = x => h("article", { className: "task" }, h("div", null, h("h3", null, x.title), h("p", { className: "soft" }, `${x.class_name} · ${x.question_count} soru${x.due ? " · Son gün: " + day(x.due) : ""}`)),
+    x.finished ? h("span", { className: "tag on" }, `${x.score} puan${x.due && new Date(x.finished) > new Date(x.due) ? " · geç" : ""}`) : x.due && new Date(x.due) < now && h("span", { className: "tag late" }, "Süresi geçti"),
+    link("#/e/" + x.activity_id, x.finished ? "Tekrar çöz" : "Çöz", x.finished ? "btn" : "btn main"));
+  const f = h("form", { className: "box", onsubmit: run(async () => { const r = await api("POST", "/join", { code: f.elements.code.value }); toast(r.joined ? `${r.name} sınıfına katıldın.` : `Zaten ${r.name} sınıfındasın.`); route(); }) },
+    h("h2", null, "Sınıfa katıl"), field("Öğretmeninin verdiği kod", h("input", { name: "code", required: true, maxLength: 20, autocomplete: "off", style: "text-transform:uppercase" })), h("button", null, "Katıl"));
+  app.replaceChildren(...verifyBanner(), h("h1", null, "Ödevlerim"), h("div", { className: "stage" },
+    h("div", null, ...(todo.length ? todo.map(row) : [h("p", null, d.classes.length ? "Bekleyen ödevin yok. " : "Henüz bir sınıfta değilsin. Kodunla katıl ya da öğretmeninin seni eklemesini iste. ", link("#/kesfet", "Keşfet'e bak", ""))]), done.length > 0 && h("h2", { style: "margin-top:28px" }, "Bitirdiklerin"), ...done.map(row)),
+    h("div", null, f, d.classes.length > 0 && h("div", { className: "box" }, h("h2", null, "Sınıflarım"), d.classes.map(c => h("div", { className: "row between" }, h("span", null, h("b", null, c.name), h("br"), c.teacher), h("button", { className: "plain", onclick: run(async () => { if (!(await sure("Sınıftan çıkılsın mı?", `${c.name} sınıfının ödevlerini artık göremezsin.`, "Çık"))) return; await api("POST", `/classes/${c.id}/leave`, {}); route(); }) }, "Çık")))))));
+}
+async function classes() {
+  const l = await api("GET", "/classes");
+  const f = h("form", { className: "row", onsubmit: run(async () => go("/sinif/" + (await api("POST", "/classes", { name: f.elements.name.value })).id)) }, h("label", { style: "margin:0;flex:1 1 220px;max-width:360px" }, "Yeni sınıf adı", h("input", { name: "name", required: true, maxLength: 60, placeholder: "5-A Türkçe" })), h("button", { className: "main", style: "align-self:end" }, "Sınıf kur"));
+  app.replaceChildren(h("h1", null, "Sınıflarım"), f, h("div", { className: "grid", style: "margin-top:20px" }, l.map(c => h("article", { className: "card" }, h("div", { className: "pad" }, h("h2", null, link("#/sinif/" + c.id, c.name, "")), h("p", null, `${c.students} öğrenci · ${c.homework} ödev`), h("p", { className: "soft" }, "Katılma kodu: ", h("b", null, c.code)))))), l.length ? "" : h("p", null, "Henüz sınıfın yok. Bir ad yazıp kur, sonra öğrencilerini ekle."));
+}
+async function classroom(id) {
+  const c = await api("GET", "/classes/" + id), url = "/classes/" + id;
+  const score = {}; c.scores.forEach(s => (score[s.user_id + s.activity_id] = s));
+  const addForm = h("form", { className: "box", onsubmit: run(async () => {
+    const r = await api("POST", url + "/members", { lines: addForm.elements.lines.value });
+    for (const x of r.choose) {
+      const pick = await modal(`Hangi ${x.name}?`, h("p", null, "Bu adla birden çok öğrenci hesabı var. E-postasına göre seç."), [...x.options.map(o => [o.email, o.id]), ["Atla", ""]]);
+      if (pick) r.added.push(...(await api("POST", url + "/members", { pick })).added);
+    }
+    if (r.missing.length || r.already.length) await modal("Eklenenler", h("div", null, h("p", null, r.added.length ? "Eklendi: " + r.added.join(", ") : "Yeni öğrenci eklenmedi."), r.already.length > 0 && h("p", null, "Zaten sınıfta: " + r.already.join(", ")), r.missing.length > 0 && h("p", null, "Öğrenci hesabı bulunamadı: " + r.missing.join(", ") + ". Önce “Öğrenci” olarak üye olmaları gerekir. Adı hesaptaki gibi yaz ya da e-postasını dene.")));
+    else if (r.added.length) toast(`${r.added.length} öğrenci eklendi.`);
+    route();
+  }) }, h("h2", null, "Öğrenci ekle"), field("Ad soyad ya da e-posta (her satıra bir kişi)", h("textarea", { name: "lines", required: true })), h("button", null, "Ekle"),
+    h("p", { style: "margin-top:16px" }, "Ya da bu kodu ver, kendileri katılsın: ", h("b", { style: "font-size:20px" }, c.code), " ", h("button", { type: "button", className: "plain", onclick: run(async () => { try { await navigator.clipboard.writeText(c.code); toast("Kod kopyalandı."); } catch { throw new Error("Kopyalanamadı, kodu elle yaz."); } }) }, "Kopyala")));
+  const hw = c.available.length ? h("form", { className: "box", onsubmit: run(async () => { await api("POST", url + "/homework", { activity: hw.elements.activity.value, due: hw.elements.due.value }); toast("Ödev verildi."); route(); }) }, h("h2", null, "Ödev ver"), field("Etkinlik", h("select", { name: "activity" }, c.available.map(a => h("option", { value: a.id }, a.title)))), field("Son gün (isteğe bağlı)", h("input", { name: "due", type: "date" })), h("button", null, "Ödev ver"))
+    : h("div", { className: "box" }, h("h2", null, "Ödev ver"), h("p", null, "Verilebilecek başka etkinliğin yok. Taslaklar ödev verilemez, önce yayınla."), link("#/etkinliklerim", "Etkinliklerim"));
+  const mark = (m, x) => { const s = score[m.id + x.activity_id]; return s ? [h("b", null, s.score), x.due && new Date(s.finished) > new Date(x.due) && h("span", { className: "soft" }, " geç")] : h("span", { className: "soft" }, "Çözmedi"); };
+  app.replaceChildren(h("p", null, link("#/siniflarim", "Sınıflarım", "")), h("div", { className: "row between" }, h("h1", null, c.name), h("div", { className: "row" },
+      h("button", { onclick: run(async () => { const i = h("input", { value: c.name, maxLength: 60 }); if (await modal("Sınıfın adı", field("Ad", i), [["Vazgeç", false], ["Kaydet", true, "main"]])) { await api("PUT", url, { name: i.value }); route(); } }) }, "Adını değiştir"),
+      h("button", { className: "danger", onclick: run(async () => { if (!(await sure("Sınıf silinsin mi?", "Öğrenci listesi ve ödevler silinir. Hesaplar, etkinlikler ve puanlar kalır."))) return; await api("DELETE", url); go("/siniflarim"); }) }, "Sınıfı sil"))),
+    h("div", { className: "stage" }, h("div", null,
+      h("h2", null, `Öğrenciler ve puanlar (${c.members.length})`),
+      c.members.length ? h("div", { className: "scroll" }, h("table", { className: "book" }, h("thead", null, h("tr", null, h("th", null, "Öğrenci"), c.homework.map(x => h("th", null, link("#/rapor/" + x.activity_id, x.title, ""), h("div", { className: "soft" }, `${c.members.filter(m => score[m.id + x.activity_id]).length}/${c.members.length} çözdü`))), h("th", null, ""))),
+        h("tbody", null, c.members.map(m => h("tr", null, h("td", null, m.name, h("div", { className: "soft" }, m.email)), c.homework.map(x => h("td", null, mark(m, x))), h("td", null, h("button", { className: "plain", "aria-label": `${m.name} sınıftan çıkar`, onclick: run(async () => { if (!(await sure("Öğrenci çıkarılsın mı?", `${m.name} bu sınıfın ödevlerini artık göremez.`, "Çıkar"))) return; await api("DELETE", `${url}/members/${m.id}`); route(); }) }, "Çıkar"))))))) : h("p", null, "Henüz öğrenci yok. Adlarını yazarak ekle ya da sınıf kodunu paylaş."),
+      c.homework.length > 0 && h("h2", { style: "margin-top:28px" }, "Verilen ödevler"), c.homework.map(x => h("article", { className: "task" }, h("div", null, h("h3", null, x.title), h("p", { className: "soft" }, (x.due ? "Son gün: " + day(x.due) : "Son gün yok") + (x.visibility === "draft" ? " · Taslağa alınmış, öğrenciler göremiyor" : ""))), link("#/rapor/" + x.activity_id, "Rapor"), h("button", { className: "plain", onclick: run(async () => { if (!(await sure("Ödev kaldırılsın mı?", "Öğrencilerin listesinden çıkar, puanları silinmez.", "Kaldır"))) return; await api("DELETE", `${url}/homework/${x.id}`); route(); }) }, "Kaldır")))),
+    h("div", null, addForm, hw)));
 }
 async function mine() {
   const list = await api("GET", "/mine");
@@ -193,7 +250,7 @@ async function mine() {
   }) });
   const sample = run(sampleActivity);
   app.replaceChildren(
-    ...(mailOn && !me.verified ? [h("div", { className: "banner" }, `${me.email} adresini henüz doğrulamadın.`, h("button", { onclick: run(async () => { await api("POST", "/resend", {}); toast("Doğrulama maili gönderildi."); }) }, "Maili tekrar gönder"))] : []),
+    ...verifyBanner(),
     h("div", { className: "row between" }, h("h1", null, "Etkinliklerim"), h("div", { className: "row" }, h("button", { className: "main", onclick: run(() => create({ title: "Yeni etkinlik" })) }, "Yeni etkinlik"), h("button", { onclick: () => pick.click() }, "Dosyadan al"), pick)),
     list.length ? cards(list, a => [
       h("p", null, h("span", { className: "tag" + (a.visibility === "draft" ? "" : " on") }, VIS[a.visibility]), ` ${a.attempt_count} sonuç`),
@@ -208,14 +265,16 @@ async function results() {
 function account() {
   const pw = (name, text, ac) => field(text, h("input", { name, type: "password", required: true, minLength: name === "password" ? 8 : 1, autocomplete: ac }));
   let notes = me.notify_mail;
+  const other = me.role === "teacher" ? "personal" : "teacher";
+  const kind = h("p", null, "Hesap türü: ", h("b", null, ROLE[me.role]), me.role === "student" ? h("span", { className: "soft" }, " · Yanlış seçtiysen İletişim'den yaz.") : h("button", { className: "plain", onclick: run(async () => { await api("POST", "/role", { role: other }); await whoami(); toast(`Hesabın artık ${ROLE[other]}.`); route(); }) }, `${ROLE[other]} hesabına geç`));
   const f0 = h("form", { className: "box", onsubmit: run(async () => { await api("POST", "/profile", { name: f0.elements.name.value, notify_mail: notes }); await whoami(); toast("Kaydedildi."); }) }, h("h2", null, "Profil"), field("Adın", h("input", { name: "name", value: me.name, required: true, maxLength: 60 })),
-    mailOn && check("Biri etkinliğimi bitirince mail gönder (e-postan doğrulanmış olmalı)", notes, v => (notes = v)), h("button", null, "Kaydet"));
+    mailOn && me.role !== "student" && check("Biri etkinliğimi bitirince mail gönder (e-postan doğrulanmış olmalı)", notes, v => (notes = v)), h("button", null, "Kaydet"));
   const f1 = h("form", { className: "box", onsubmit: run(async () => { setToken((await api("POST", "/password", Object.fromEntries(new FormData(f1)))).token); f1.reset(); toast("Şifren değişti."); }) }, h("h2", null, "Şifre değiştir"), pw("current", "Mevcut şifre", "current-password"), pw("password", "Yeni şifre (en az 8 karakter)", "new-password"), h("button", null, "Değiştir"));
   const f2 = h("form", { className: "box", onsubmit: run(async () => {
     if (!(await sure("Hesabın silinsin mi?", "Etkinliklerin, yüklediğin videolar ve tüm sonuçlar kalıcı olarak silinecek.", "Hesabımı sil"))) return;
     await api("POST", "/delete-account", Object.fromEntries(new FormData(f2))); me = null; setToken(null); go("/");
   }) }, h("h2", null, "Hesabı sil"), h("p", null, "Etkinliklerin ve sonuçların da silinir, geri alınamaz."), pw("current", "Şifren", "current-password"), h("button", { className: "danger" }, "Hesabımı sil"));
-  app.replaceChildren(h("div", { className: "narrow" }, h("h1", null, "Hesabım"), h("p", null, me.email, mailOn && h("span", { className: "tag" + (me.verified ? " on" : ""), style: "margin-left:8px" }, me.verified ? "Doğrulandı" : "Doğrulanmadı")), me.admin && h("p", null, link("#/yonetim", "Yönetici paneli")), f0, h("p", null, h("button", { onclick: run(async () => { await api("POST", "/logout", {}); me = null; setToken(null); go("/"); }) }, "Çıkış yap")), f1, f2));
+  app.replaceChildren(h("div", { className: "narrow" }, h("h1", null, "Hesabım"), h("p", null, me.email, mailOn && h("span", { className: "tag" + (me.verified ? " on" : ""), style: "margin-left:8px" }, me.verified ? "Doğrulandı" : "Doğrulanmadı")), kind, me.admin && h("p", null, link("#/yonetim", "Yönetici paneli")), f0, h("p", null, h("button", { onclick: run(async () => { await api("POST", "/logout", {}); me = null; setToken(null); go("/"); }) }, "Çıkış yap")), f1, f2));
 }
 
 /* ---------- çözme ---------- */
@@ -237,10 +296,10 @@ async function remove(id, back) {
 }
 async function play(a, { attempt, questions }) {
   const mineView = view, done = {};
-  let player = null, current = null, off = false, over = false, timer, maxT = 0, last = performance.now();
-  const box = h("div", { className: "video" }), fill = h("i"), track = h("div", { className: "track", "aria-hidden": "true" }, fill), side = h("div", { "aria-live": "polite" });
+  let player = null, current = null, off = false, over = false, timer, wait = 0, maxT = 0, last = performance.now();
+  const box = h("div", { className: "video" }), cover = h("div", { className: "cover", hidden: true }, "Önce soruyu cevapla"), fill = h("i"), track = h("div", { className: "track", "aria-hidden": "true" }, fill), side = h("div", { "aria-live": "polite" });
   const stops = questions.map(() => h("b")); track.append(...stops);
-  app.replaceChildren(h("h2", null, a.title), h("div", { className: "stage" }, h("div", null, box, track), side));
+  app.replaceChildren(h("h2", null, a.title), h("div", { className: "stage" }, h("div", null, h("div", { className: "frame" }, box, cover), track), side));
   const nextQ = () => questions.find(x => !done[x.id]);
   const status = () => {
     const left = questions.filter(x => !done[x.id]).length;
@@ -261,10 +320,14 @@ async function play(a, { attempt, questions }) {
     app.focus(); scrollTo(0, 0);
   }
   const advance = () => { const x = nextQ(); x ? ask(x) : run(finish)(); };
+  // Soru açıkken video kilitlenir: fareyle de klavyeyle de oynatılamaz.
+  const lock = on => { box.inert = on; cover.hidden = !on; };
+  const hold = () => { if (!current || !player) return; player.pause(); if (Math.abs(player.time() - current.time) > 1) player.seek(current.time); };
   function ask(x) {
-    current = x; draw();
+    current = x; lock(true); draw();
     const at = questions.indexOf(x) + 1, body = h("form", { className: "box" }), title = h("h2", { tabIndex: -1, style: "white-space:pre-wrap" }, x.text);
-    const cont = () => { current = null; status(); draw(); if (off || !player || player.ended()) advance(); else player.play(); };
+    const again = () => { current = null; lock(false); status(); wait = performance.now() + 2500; player.seek(Math.max(0, x.time - 15)); player.play(); };
+    const cont = () => { current = null; lock(false); status(); draw(); if (off || !player || player.ended()) advance(); else player.play(); };
     const label = h("p", { className: "soft" }, `Soru ${at}/${questions.length}` + (x.points ? ` · ${x.points} puan` : " · Bilgi"));
     if (x.type === "note") {
       body.append(label, title, h("button", { className: "main" }, "Devam et"));
@@ -273,12 +336,12 @@ async function play(a, { attempt, questions }) {
       const opts = x.type === "choice" ? x.options.map((o, i) => h("label", { className: "opt" }, h("input", { type: x.multi ? "checkbox" : "radio", name: "o", value: i }), h("span", null, o))) : [];
       const input = x.type === "text" && h("input", { maxLength: 500, autocomplete: "off", "aria-label": "Cevabın" });
       const send = h("button", { className: "main", style: "margin-top:10px" }, "Cevapla");
-      body.append(label, title, ...(x.multi ? [h("p", { className: "soft" }, "Birden fazla doğru şık var.")] : []), ...opts, ...(input ? [input] : []), send);
+      body.append(label, title, ...(x.multi ? [h("p", { className: "soft" }, "Birden fazla doğru şık var.")] : []), ...opts, ...(input ? [input] : []), send, ...(player && !off && x.time > 2 ? [h("button", { type: "button", className: "plain", onclick: again }, "Son 15 saniyeyi tekrar izle")] : []));
       body.onsubmit = run(async () => {
         const value = input ? input.value : opts.flatMap((l, i) => (l.firstChild.checked ? [i] : []));
         const r = await api("POST", `/attempts/${attempt}/answer`, { question: x.id, value });
         done[x.id] = r.ok ? "ok" : "no";
-        body.onsubmit = e => e.preventDefault();
+        body.onsubmit = e => e.preventDefault(); body.querySelector(".plain")?.remove();
         opts.forEach((l, i) => { l.firstChild.disabled = true; if (r.answer.includes(i)) { l.classList.add("ok"); l.append(h("b", null, "✓")); } else if (value.includes(i)) { l.classList.add("no"); l.append(h("b", null, "✗")); } });
         if (input) input.readOnly = true;
         const next = h("button", { type: "button", className: "main", onclick: cont }, "Devam et");
@@ -290,13 +353,13 @@ async function play(a, { attempt, questions }) {
   }
   const broken = () => {
     if (off) return; off = true; clearInterval(timer);
-    box.replaceWith(h("div", { className: "box" }, h("h2", null, "Video burada açılamadı"), a.video_type === "youtube" ? h("p", null, "Video sahibi başka sitelerde oynatmayı kapatmış olabilir. ", h("a", { href: "https://www.youtube.com/watch?v=" + a.video_ref, target: "_blank", rel: "noopener" }, "YouTube'da izleyip"), " soruları buradan çözebilirsin.") : h("p", null, "Tarayıcın bu dosyayı oynatamıyor olabilir."), h("button", { onclick: () => { if (!current) advance(); } }, "Soruları göster")));
+    cover.remove(); box.replaceWith(h("div", { className: "box" }, h("h2", null, "Video burada açılamadı"), a.video_type === "youtube" ? h("p", null, "Video sahibi başka sitelerde oynatmayı kapatmış olabilir. ", h("a", { href: "https://www.youtube.com/watch?v=" + a.video_ref, target: "_blank", rel: "noopener" }, "YouTube'da izleyip"), " soruları buradan çözebilirsin.") : h("p", null, "Tarayıcın bu dosyayı oynatamıyor olabilir."), h("button", { onclick: () => { if (!current) advance(); } }, "Soruları göster")));
   };
   box.addEventListener("videoerror", broken);
   leave = () => { clearInterval(timer); try { player?.destroy(); } catch {} };
   status(); draw();
   try {
-    const p = await makePlayer(box, a.video_type, a.video_ref, { onEnd: () => { if (!current && !over && player) advance(); }, onPlay: () => { if (current) player?.pause(); } });
+    const p = await makePlayer(box, a.video_type, a.video_ref, { onEnd: () => { if (!current && !over && player) advance(); }, onPlay: hold });
     if (view !== mineView) return p.destroy();
     player = p;
   } catch { if (view === mineView) broken(); return; }
@@ -304,7 +367,8 @@ async function play(a, { attempt, questions }) {
   player.play(); draw();
   timer = setInterval(() => {
     const now = performance.now(), room = ((now - last) / 1000) * 2 + 1.5; last = now;
-    if (current || over) return;
+    if (current && player.playing()) hold();
+    if (current || over || now < wait) return;
     let t = player.time();
     if (a.no_seek) { if (t > maxT + room) { player.seek(maxT); t = maxT; } else maxT = Math.max(maxT, t); }
     const x = nextQ();
@@ -396,7 +460,7 @@ async function editor(id) {
       h("div", null,
         h("div", { className: "box" }, h("h2", null, "Etkinlik"), field("Başlık", cur("title", h("input", { maxLength: 150 }))), field("Açıklama", cur("description", h("textarea", { maxLength: 2000 }))),
           field("Kategori", cur("category", h("select", null, h("option", { value: "" }, "Seçilmedi"), categories.map(c => h("option", { value: c }, c))))),
-          field("Kimler açabilir?", cur("visibility", h("select", null, h("option", { value: "draft" }, "Yalnızca ben (taslak)"), h("option", { value: "link" }, "Bağlantıya sahip herkes"), h("option", { value: "public" }, "Herkes, Keşfet'te de görünsün")))),
+          field("Kimler açabilir?", cur("visibility", h("select", null, h("option", { value: "draft" }, "Yalnızca ben (taslak)"), (me.role === "teacher" || a.visibility === "class") && h("option", { value: "class" }, "Yalnızca ödev verdiğim sınıflar"), h("option", { value: "link" }, "Bağlantıya sahip herkes"), h("option", { value: "public" }, "Herkes, Keşfet'te de görünsün")))),
           check("Çözenler soru kağıdını ve yüklediğim videoyu indirebilsin", a.allow_download, v => { a.allow_download = v; touch(); }), check("İleri sarmayı engelle", a.no_seek, v => { a.no_seek = v; touch(); })),
         h("div", { className: "box" }, h("h2", null, "Video"), field("YouTube bağlantısı", url), h("p", null, h("button", { onclick: () => { const v = ytId(url.value); if (!v) return toast("Bu bir YouTube bağlantısına benzemiyor."); Object.assign(a, { video_type: "youtube", video_ref: v }); touch(); showVideo(); } }, "Bu videoyu kullan")),
           field(`Ya da dosya yükle (MP4 veya WebM, en fazla ${maxMb} MB)`, upload), bar, h("p", { className: "soft" }, "Yalnızca sana ait ya da kullanma iznin olan videoları yükle.")),
@@ -408,12 +472,17 @@ async function editor(id) {
 /* ---------- rapor ve kağıt ---------- */
 async function report(id) {
   const r = await api("GET", `/activities/${id}/report`), n = r.attempts.length, avg = n ? Math.round(r.attempts.reduce((s, t) => s + t.score, 0) / n) : 0;
+  const names = [...new Set(r.attempts.flatMap(t => t.classes))].sort((x, y) => x.localeCompare(y, "tr")), people = h("div");
+  const filter = h("select", null, h("option", { value: "" }, "Herkes"), h("option", { value: "*" }, "Tüm sınıflarım"), names.map(c => h("option", { value: "=" + c }, c)), h("option", { value: "-" }, "Sınıflarımda olmayanlar"));
   app.replaceChildren(h("div", { className: "row between" }, h("h1", null, r.title), h("div", { className: "row" }, link("#/duzenle/" + id, "Düzenle"), n > 0 && saver(`/api/activities/${id}/results.csv`, "Sonuçları indir", "main"))),
     ...(n ? [h("div", { className: "nums" }, h("div", null, h("b", null, n), "tamamlanan deneme"), h("div", null, h("b", null, avg), "ortalama puan")),
       h("h2", null, "Sorulara göre doğru oranı"), ...r.stats.map((s, i) => { const p = s.answered ? Math.round((100 * s.right) / s.answered) : 0; return h("div", null, h("div", null, `${i + 1}. ${s.text} `, h("b", null, s.answered ? `%${p}` : "cevap yok")), h("div", { className: "meter" }, h("i", { style: `width:${p}%` }))); }),
-      h("h2", { style: "margin-top:28px" }, "Çözenler"), ...r.attempts.map(t => h("details", { className: "q" }, h("summary", null, h("b", null, `${t.name}: ${t.score}`), ` · ${t.points}/${t.max_points} puan · ${date(t.finished)}${t.guest ? " · misafir" : ""}`),
-        h("div", null, reviewList(t.review), h("button", { className: "danger", onclick: run(async () => { if (!(await sure("Sonuç silinsin mi?", `${t.name}: ${t.score} puan`))) return; await api("DELETE", "/attempts/" + t.id); route(); }) }, "Bu sonucu sil"))))]
+      h("h2", { style: "margin-top:28px" }, "Çözenler"), names.length ? field("Sınıfa göre göster", filter) : "", people]
       : [h("p", null, "Henüz bitiren yok. Etkinliği yayınlayıp bağlantısını paylaşınca sonuçlar burada toplanır.")]));
+  const list = () => { const l = r.attempts.filter(t => !filter.value || (filter.value === "*" ? t.classes.length : filter.value === "-" ? !t.classes.length : t.classes.includes(filter.value.slice(1)))); people.replaceChildren(l.length > 0 && filter.value ? h("p", { className: "soft" }, `${l.length} deneme · ortalama ${Math.round(l.reduce((s, t) => s + t.score, 0) / l.length)}`) : "", ...(l.length ? l.map(person) : [h("p", null, "Bu seçimde çözen yok.")])); };
+  const person = t => ( h("details", { className: "q" }, h("summary", null, h("b", null, `${t.name}: ${t.score}`), " ", t.classes.map(c => h("span", { className: "tag cls" }, c)), ` · ${t.points}/${t.max_points} puan · ${date(t.finished)}${t.guest ? " · misafir" : ""}`),
+        h("div", null, reviewList(t.review), h("button", { className: "danger", onclick: run(async () => { if (!(await sure("Sonuç silinsin mi?", `${t.name}: ${t.score} puan`))) return; await api("DELETE", "/attempts/" + t.id); route(); }) }, "Bu sonucu sil"))));
+  filter.onchange = list; if (n) list();
 }
 async function paper(id) {
   const p = await api("GET", `/activities/${id}/paper`), key = h("div", { hidden: true, style: "break-before:page" }, h("h2", null, "Cevap anahtarı"), h("ol", null, p.questions.map(x => h("li", null, (x.correct || []).join(" / ")))));
@@ -428,7 +497,8 @@ async function admin() {
   app.replaceChildren(h("h1", null, "Yönetici paneli"),
     h("div", { className: "nums" }, [[c.users, "üye"], [c.activities, "etkinlik"], [c.attempts, "tamamlanan deneme"], [Math.round(c.bytes / 1048576) + " MB", "yüklenen video"], [c.mails, "son 24 saatte mail"]].map(([n, t]) => h("div", null, h("b", null, n), t))),
     h("h2", null, "Mesajlar ve bildirimler"), ...(d.messages.length ? d.messages.map(m => h("div", { className: "box" }, h("p", { className: "soft" }, `${m.name}${m.email ? " · " + m.email : ""} · ${date(m.created)}`), m.activity_id && h("p", null, "Bildirilen etkinlik: ", link("#/e/" + m.activity_id, m.title, "")), h("p", { style: "white-space:pre-wrap" }, m.text), h("button", { onclick: run(async () => { await api("POST", "/admin/messages/" + m.id, {}); route(); }) }, m.done ? "Yeniden aç" : "Tamamlandı"))) : [h("p", null, "Henüz mesaj yok.")]),
-    h("h2", null, "Yayındaki etkinlikler"), h("div", { className: "scroll" }, h("table", null, h("tbody", null, d.activities.map(a => h("tr", null, h("td", null, link("#/e/" + a.id, a.title, "")), h("td", null, a.owner_name), h("td", null, VIS[a.visibility]), h("td", null, h("button", { className: "danger", onclick: run(() => remove(a.id, "/yonetim")) }, "Sil"))))))));
+    h("h2", null, "Üyeler"), h("div", { className: "scroll" }, h("table", null, h("tbody", null, d.users.map(u => h("tr", null, h("td", null, u.name, h("div", { className: "soft" }, u.email)), h("td", null, date(u.created)), h("td", null, h("select", { "aria-label": `${u.name} hesap türü`, onchange: run(async e => { try { await api("POST", "/admin/users/" + u.id, { role: e.target.value }); toast("Hesap türü değişti."); } finally { route(); } }) }, Object.entries(ROLE).map(([v, t]) => h("option", { value: v, selected: v === u.role }, t))))))))),
+    h("h2", { style: "margin-top:28px" }, "Yayındaki etkinlikler"), h("div", { className: "scroll" }, h("table", null, h("tbody", null, d.activities.map(a => h("tr", null, h("td", null, link("#/e/" + a.id, a.title, "")), h("td", null, a.owner_name), h("td", null, VIS[a.visibility]), h("td", null, h("button", { className: "danger", onclick: run(() => remove(a.id, "/yonetim")) }, "Sil"))))))));
 }
 function contact() {
   const f = h("form", { className: "narrow", onsubmit: run(async () => { await api("POST", "/contact", Object.fromEntries(new FormData(f))); f.reset(); await modal("Mesajın ulaştı", h("p", null, "Teşekkürler, en kısa sürede bakacağız.")); }) },
@@ -438,9 +508,9 @@ function contact() {
   app.replaceChildren(f);
 }
 const INFO = {
-  hakkinda: ["Hakkında", ["", "İzleçöz, videoları izlenen değil çözülen bir şeye çevirmek için yapıldı. Videonun istediğin yerine soru koyarsın, video orada durur, izleyen cevaplayıp devam eder."], ["Kimler için?", "Ders anlatanlar, ders çalışanlar ve bir videonun gerçekten anlaşılıp anlaşılmadığını merak eden herkes için. Öğrenci ya da öğretmen diye ayrı hesap yok, herkes hem hazırlayabilir hem çözebilir."]],
-  yardim: ["Yardım", ["Nasıl etkinlik kurarım?", "Etkinliklerim sayfasında Yeni etkinlik'e bas. YouTube bağlantısını yapıştır ya da video yükle, videoyu durdurup soru ekle, sonra Kaydet'e bas."], ["Başkaları nasıl çözecek?", "“Kimler açabilir?” ayarını değiştirip kaydet, ardından bağlantıyı kopyalayıp gönder. Çözmek için üyelik gerekmez."], ["Puanları nerede görürüm?", "Etkinliğin Rapor sayfasında. Oradan Excel'de açılan bir dosya olarak da indirebilirsin."], ["Video neden açılmıyor?", "Video sahibi başka sitelerde oynatmayı kapatmış olabilir. Başka bir video dene."], ["Kısa cevap nasıl kontrol ediliyor?", "Büyük-küçük harf ve fazla boşluk önemsenmez. Kabul edeceğin her yazılışı ayrı satıra ekle."], ["Şifremi unuttum", "Giriş sayfasındaki “Şifremi unuttum” bağlantısını kullan."]],
-  gizlilik: ["Gizlilik", ["Neleri saklıyoruz?", "Üyelerin adı, e-postası ve geri çevrilemeyecek biçimde karıştırılmış şifresi; hazırlanan etkinlikler, yüklenen videolar, verilen cevaplar, puanlar ve bize yazılan mesajlar. Misafirlerden yalnızca yazdıkları ad ve cevapları."], ["Kim görür?", "Cevaplarını ve puanını, çözdüğün etkinliği hazırlayan kişi görür. Herkese açık etkinliklerde hazırlayanın adı görünür. Site yöneticisi teknik olarak kayıtlara erişebilir."], ["Nerede duruyor?", "Veriler Neon'un Frankfurt'taki sunucularında, sayfalar GitHub Pages'te. YouTube videoları YouTube'dan yüklenir ve YouTube kendi kurallarına göre veri toplayabilir. Mailler Google üzerinden gönderilir."], ["Çerez ve reklam", "Reklam ve izleme kodu yok. Girişini ve tema seçimini hatırlamak için tarayıcında küçük bir kayıt tutulur."], ["Verimi nasıl silerim?", "Hesabım sayfasından hesabını sildiğinde etkinliklerin, videoların ve hesabınla çözdüğün sonuçlar da silinir. Misafir sonuçları için etkinliği hazırlayana ya da bize yaz."], ["Çocuklar", "18 yaşından küçükler siteyi velisinin ya da öğretmeninin bilgisiyle kullanmalı. Misafir girişinde soyadı yazmak gerekmez."]],
+  hakkinda: ["Hakkında", ["", "İzleçöz, videoları izlenen değil çözülen bir şeye çevirmek için yapıldı. Videonun istediğin yerine soru koyarsın, video orada durur, izleyen cevaplayıp devam eder."], ["Kimler için?", "Ders anlatanlar, ders çalışanlar ve bir videonun gerçekten anlaşılıp anlaşılmadığını merak eden herkes için. Öğretmenler sınıf kurup ödev verir, öğrenciler ödevlerini çözer, bireysel üyeler kendileri için hazırlayıp çözer."]],
+  yardim: ["Yardım", ["Nasıl etkinlik kurarım?", "Etkinliklerim sayfasında Yeni etkinlik'e bas. YouTube bağlantısını yapıştır ya da video yükle, videoyu durdurup soru ekle, sonra Kaydet'e bas."], ["Başkaları nasıl çözecek?", "“Kimler açabilir?” ayarını değiştirip kaydet, ardından bağlantıyı kopyalayıp gönder. Çözmek için üyelik gerekmez."], ["Puanları nerede görürüm?", "Etkinliğin Rapor sayfasında. Oradan Excel'de açılan bir dosya olarak da indirebilirsin."], ["Video neden açılmıyor?", "Video sahibi başka sitelerde oynatmayı kapatmış olabilir. Başka bir video dene."], ["Kısa cevap nasıl kontrol ediliyor?", "Büyük-küçük harf ve fazla boşluk önemsenmez. Kabul edeceğin her yazılışı ayrı satıra ekle."], ["Sınıfıma nasıl öğrenci eklerim?", "Sınıflarım sayfasından sınıfını aç. Öğrencinin hesabındaki adını ya da e-postasını yaz, ya da sınıf kodunu ver. Öğrencinin önce “Öğrenci” olarak üye olması gerekir."], ["Öğrenciler neleri görebilir?", "Keşfet'teki etkinlikleri ve sınıflarında verilen ödevleri. Öğrenci hesabıyla etkinlik hazırlanamaz."], ["Şifremi unuttum", "Giriş sayfasındaki “Şifremi unuttum” bağlantısını kullan."]],
+  gizlilik: ["Gizlilik", ["Neleri saklıyoruz?", "Üyelerin adı, e-postası ve geri çevrilemeyecek biçimde karıştırılmış şifresi; hazırlanan etkinlikler, yüklenen videolar, verilen cevaplar, puanlar ve bize yazılan mesajlar. Misafirlerden yalnızca yazdıkları ad ve cevapları."], ["Kim görür?", "Cevaplarını ve puanını, çözdüğün etkinliği hazırlayan kişi görür. Bir sınıftaysan öğretmenin adını, ödev puanlarını ve kısaltılmış e-postanı da görür. İstediğin zaman sınıftan çıkabilirsin. Herkese açık etkinliklerde hazırlayanın adı görünür. Site yöneticisi teknik olarak kayıtlara erişebilir."], ["Nerede duruyor?", "Veriler Neon'un Frankfurt'taki sunucularında, sayfalar GitHub Pages'te. YouTube videoları YouTube'dan yüklenir ve YouTube kendi kurallarına göre veri toplayabilir. Mailler Google üzerinden gönderilir."], ["Çerez ve reklam", "Reklam ve izleme kodu yok. Girişini ve tema seçimini hatırlamak için tarayıcında küçük bir kayıt tutulur."], ["Verimi nasıl silerim?", "Hesabım sayfasından hesabını sildiğinde etkinliklerin, videoların ve hesabınla çözdüğün sonuçlar da silinir. Misafir sonuçları için etkinliği hazırlayana ya da bize yaz."], ["Çocuklar", "18 yaşından küçükler siteyi velisinin ya da öğretmeninin bilgisiyle kullanmalı. Misafir girişinde soyadı yazmak gerekmez."]],
   kosullar: ["Kullanım koşulları", ["İçerik", "Yalnızca sana ait ya da kullanma iznin olan videoları ve soruları ekle. Eklediğin içerikten sen sorumlusun."], ["Yasak olanlar", "Hakaret, nefret, şiddet, cinsel içerik, başkasının kişisel bilgisini paylaşmak ve siteyi bozmaya çalışmak. Böyle içerikler haber verilmeden kaldırılabilir."], ["Hizmet", "İzleçöz ücretsizdir ve olduğu gibi sunulur. Kesinti olabilir, önemli etkinliklerini dosya olarak indirip yedekle."], ["Bildirme", "Uygunsuz bir şey görürsen etkinlik sayfasındaki “Sorun bildir” düğmesini kullan."]]
 };
 const info = k => app.replaceChildren(h("div", { className: "text" }, h("h1", null, INFO[k][0]), INFO[k].slice(1).map(([t, p]) => [t && h("h2", null, t), h("p", null, p)]), k !== "kosullar" && h("p", null, "Başka bir sorun mu var? ", link("#/iletisim", "Bize yaz", ""))));
@@ -455,7 +525,7 @@ paint();
 /* ---------- yönlendirme ---------- */
 async function whoami() { const r = await api("GET", "/me"); me = r.user; if (!me) setToken(null); maxMb = r.maxVideoMb; mailOn = r.mailOn; categories = r.categories || []; if (r.unread > unread && lastMe) toast("Yeni bildirimin var."); unread = r.unread || 0; lastMe = Date.now(); }
 const PAGES = [[/^\/$/, home], [/^\/giris$/, () => auth(false)], [/^\/kayit$/, () => auth(true)], [/^\/unuttum$/, forgot], [/^\/sifre-yenile\/([\w-]+)$/, reset], [/^\/dogrula\/([\w-]+)$/, verify], [/^\/yonetim$/, admin, 1], [/^\/iletisim$/, contact], [/^\/(hakkinda|yardim|gizlilik|kosullar)$/, info],
-  [/^\/kesfet$/, explore], [/^\/etkinliklerim$/, mine, 1], [/^\/sonuclarim$/, results, 1], [/^\/hesap$/, account, 1],
+  [/^\/kesfet$/, explore], [/^\/etkinliklerim$/, () => (me.role === "student" ? go("/odevlerim") : mine()), 1], [/^\/odevlerim$/, homework, 1], [/^\/siniflarim$/, classes, 1], [/^\/sinif\/([\w-]+)$/, classroom, 1], [/^\/sonuclarim$/, results, 1], [/^\/hesap$/, account, 1],
   [/^\/e\/([\w-]+)$/, activity], [/^\/duzenle\/([\w-]+)$/, editor, 1], [/^\/rapor\/([\w-]+)$/, report, 1], [/^\/kagit\/([\w-]+)$/, paper]];
 let here = location.hash;
 async function route() {

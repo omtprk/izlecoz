@@ -102,3 +102,11 @@ dialog .row{margin:18px 0 0}
 .filters{margin-bottom:18px;display:grid;grid-template-columns:2fr 1fr 1fr;gap:12px;align-items:end}
 @media(max-width:600px){.filters{grid-template-columns:1fr}.filters label{margin-bottom:0}}
 @media(prefers-reduced-motion:reduce){dialog[open]{animation:none}}
+
+/* kilit, hesap türü, sınıflar */
+.frame{position:relative}.cover{position:absolute;inset:0;display:grid;place-items:end center;padding:16px;border-radius:12px;background:rgb(20 16 8/.45);color:#fff;font-weight:650;cursor:not-allowed}
+.roles{border:0;padding:0;margin:0 0 14px}.roles legend{font-weight:600;padding:0}
+.task{display:flex;flex-wrap:wrap;gap:10px 16px;align-items:center;border:1.5px solid var(--line);border-radius:12px;padding:14px 16px;margin-bottom:12px}
+.task>div{flex:1 1 220px}.task p{margin:0}
+.tag.late{background:var(--nobg);color:var(--no)}.tag.cls{background:#ffcb2e;color:#1c1a17;margin-right:4px}
+.book th{min-width:120px;font-size:14px}.book th:first-child{min-width:150px}

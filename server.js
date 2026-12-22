@@ -19,6 +19,7 @@ const sha = s => createHash("sha256").update(s).digest("hex");
 const SITE = process.env.SITE_URL || `http://localhost:${PORT}/`;
 const MAIL_URL = process.env.MAIL_URL || "", MAIL_KEY = process.env.MAIL_KEY || "";
 const CATEGORIES = ["Türkçe", "Matematik", "Fen", "Sosyal bilgiler", "Yabancı dil", "Sanat ve müzik", "Teknoloji", "Diğer"];
+const ROLES = ["student", "teacher", "personal"];
 
 /* ---------- e-posta ve bildirim ---------- */
 const esc = s => String(s).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
@@ -53,7 +54,7 @@ async function useToken(t, kind) {
 async function sendVerify(u, first) {
   const t = await newToken(u.id, "verify", 48);
   if (!t) fail(429, "Kısa sürede çok fazla istedin. Bir saat sonra tekrar dene.");
-  return mail(u.email, first ? "İzleçöz'e hoş geldin" : "E-postanı doğrula", `Merhaba ${u.name},\n${first ? "Hesabın hazır. Hemen bir video seçip ilk etkinliğini kurabilirsin.\n" : ""}E-postanın sana ait olduğunu doğrulamak için düğmeye bas. Bağlantı 48 saat geçerli.\nBu hesabı sen açmadıysan bu maili yok sayabilirsin.`, "/dogrula/" + t, "E-postamı doğrula");
+  return mail(u.email, first ? "İzleçöz'e hoş geldin" : "E-postanı doğrula", `Merhaba ${u.name},\n${first ? `Hesabın hazır. ${u.role === "student" ? "Keşfet sayfasındaki etkinlikleri çözebilir, sınıf kodunla ödevlerine ulaşabilirsin." : "Hemen bir video seçip ilk etkinliğini kurabilirsin."}\n` : ""}E-postanın sana ait olduğunu doğrulamak için düğmeye bas. Bağlantı 48 saat geçerli.\nBu hesabı sen açmadıysan bu maili yok sayabilirsin.`, "/dogrula/" + t, "E-postamı doğrula");
 }
 
 /* ---------- etkinlik verisi ---------- */
@@ -77,7 +78,7 @@ async function cleanActivity(b, userId) {
   const a = {
     title: str(b.title, 150) || "Adsız etkinlik", description: str(b.description, 2000),
     video_type: b.video_type === "file" ? "file" : "youtube", video_ref: str(b.video_ref, 60),
-    visibility: ["draft", "link", "public"].includes(b.visibility) ? b.visibility : "draft",
+    visibility: ["draft", "class", "link", "public"].includes(b.visibility) ? b.visibility : "draft",
     category: CATEGORIES.includes(b.category) ? b.category : "", allow_download: b.allow_download === true, no_seek: b.no_seek === true,
     questions: (Array.isArray(b.questions) ? b.questions : []).slice(0, 100).map(cleanQuestion).sort((x, y) => x.time - y.time)
   };
@@ -124,7 +125,7 @@ const tokenOf = req => /^Bearer ([\w-]{20,100})$/.exec(req.headers.authorization
 async function userOf(req) {
   const t = tokenOf(req);
   if (!t) return null;
-  const u = await one("select u.id,u.name,u.email,u.verified,u.notify_mail from sessions s join users u on u.id=s.user_id where s.token=$1 and s.expires>now()", [sha(t)]);
+  const u = await one("select u.id,u.name,u.email,u.verified,u.notify_mail,u.role from sessions s join users u on u.id=s.user_id where s.token=$1 and s.expires>now()", [sha(t)]);
   return u ? { ...u, admin: !!ADMIN && u.email === ADMIN } : null;
 }
 async function openSession(id) {
@@ -145,9 +146,18 @@ function missed(email) {
 }
 const password = v => { if (typeof v !== "string" || v.length < 8 || v.length > 200) fail(400, "Şifre en az 8 karakter olmalı."); return v; };
 const mustUser = u => u || fail(401, "Önce giriş yapmalısın.");
+const mustCreator = u => (mustUser(u).role === "student" ? fail(403, "Öğrenci hesabıyla etkinlik oluşturulamaz.") : u);
+const mustTeacher = u => (mustUser(u).role === "teacher" ? u : fail(403, "Sınıflar yalnızca öğretmen hesapları için."));
+const assigned = (activity, user) => one("select 1 as x from assignments s join class_members m on m.class_id=s.class_id where s.activity_id=$1 and m.user_id=$2", [activity, user]);
 const getActivity = async id => (await one("select a.*, u.name as owner_name from activities a join users u on u.id=a.owner where a.id=$1", [id])) || fail(404, "Etkinlik bulunamadı.");
 async function mine(id, u) { mustUser(u); const a = await getActivity(id); if (a.owner !== u.id) fail(403, "Bu etkinlik sana ait değil."); return a; }
-async function visible(id, u) { const a = await getActivity(id); if (a.visibility === "draft" && a.owner !== u?.id) fail(404, "Etkinlik bulunamadı."); return a; }
+async function visible(id, u) { const a = await getActivity(id); if (a.visibility === "draft" && a.owner !== u?.id) fail(404, "Etkinlik bulunamadı.");
+  if (a.owner === u?.id || a.visibility === "public" || u?.admin) return a;
+  // Sınıfa özel etkinliği yalnızca ödev verilenler, bağlantıyla açık olanı öğrenci hesapları dışındaki herkes açar.
+  if (a.visibility === "class" && !u) fail(401, "Bu etkinlik bir sınıfa özel. Öğrenci hesabınla giriş yap.");
+  if ((a.visibility === "class" || u?.role === "student") && !(await assigned(id, u.id))) fail(403, "Bu etkinlik sana ödev olarak verilmemiş.");
+  return a;
+}
 async function getAttempt(id, u) {
   const t = UUID.test(id) && (await one("select * from attempts where id=$1", [id]));
   if (!t || (t.user_id && t.user_id !== u?.id)) fail(404, "Deneme bulunamadı.");
@@ -167,11 +177,12 @@ on("POST", "/api/signup", async ({ b }) => {
   const name = str(b.name, 60), email = str(b.email, 200).toLowerCase();
   if (!name) fail(400, "Adını yaz.");
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) fail(400, "Geçerli bir e-posta yaz.");
+  if (!ROLES.includes(b.role)) fail(400, "Hesap türünü seç: öğrenci, öğretmen ya da bireysel.");
   const pass = await hashPassword(password(b.password));
-  const u = await one("insert into users(name,email,pass) values($1,$2,$3) on conflict do nothing returning id", [name, email, pass]);
+  const u = await one("insert into users(name,email,pass,role,name_key) values($1,$2,$3,$4,$5) on conflict do nothing returning id", [name, email, pass, b.role, norm(name)]);
   if (!u) fail(409, "Bu e-postayla zaten bir hesap var.");
-  await notify(u.id, "Hoş geldin! İlk etkinliğini kurmak için Etkinliklerim sayfasından başla.", "/etkinliklerim");
-  await sendVerify({ id: u.id, name, email }, true);
+  await notify(u.id, ...{ student: ["Hoş geldin! Öğretmenin sınıf kodu verdiyse Ödevlerim sayfasından katıl.", "/odevlerim"], teacher: ["Hoş geldin! Sınıflarım sayfasından ilk sınıfını kurabilirsin.", "/siniflarim"], personal: ["Hoş geldin! İlk etkinliğini kurmak için Etkinliklerim sayfasından başla.", "/etkinliklerim"] }[b.role]);
+  await sendVerify({ id: u.id, name, email, role: b.role }, true);
   return openSession(u.id);
 });
 on("POST", "/api/login", async ({ b }) => {
@@ -223,7 +234,7 @@ on("POST", "/api/resend", async ({ u }) => {
 on("POST", "/api/profile", async ({ u, b }) => {
   const name = str(b.name, 60);
   if (!name) fail(400, "Adını yaz.");
-  await q("update users set name=$1,notify_mail=$2 where id=$3", [name, b.notify_mail === true, mustUser(u).id]);
+  await q("update users set name=$1,notify_mail=$2,name_key=$4 where id=$3", [name, b.notify_mail === true, mustUser(u).id, norm(name)]);
   return {};
 });
 on("GET", "/api/notifications", ({ u }) => q("select text,link,seen,created from notifications where user_id=$1 order by created desc limit 30", [mustUser(u).id]));
@@ -253,8 +264,105 @@ on("GET", "/api/admin", async ({ u }) => {
   mustAdmin(u);
   return { counts: await one("select (select count(*)::int from users) as users,(select count(*)::int from activities) as activities,(select count(*)::int from attempts where finished is not null) as attempts,(select coalesce(sum(size),0)::float8 from videos) as bytes,(select count(*)::int from mails where created>now()-interval '1 day') as mails"),
     messages: await q("select m.id,m.name,m.email,m.text,m.done,m.created,m.activity_id,a.title from messages m left join activities a on a.id=m.activity_id order by m.done,m.created desc limit 100"),
-    activities: await q("select a.id,a.title,a.visibility,a.created,u.name as owner_name from activities a join users u on u.id=a.owner where a.visibility<>'draft' order by a.created desc limit 50") };
+    activities: await q("select a.id,a.title,a.visibility,a.created,u.name as owner_name from activities a join users u on u.id=a.owner where a.visibility<>'draft' order by a.created desc limit 50"),
+    users: await q("select id,name,email,role,created from users order by created desc limit 200") };
 });
+on("POST", "/api/admin/users/:id", async ({ u, b, id }) => {
+  mustAdmin(u);
+  if (!UUID.test(id) || !ROLES.includes(b.role)) fail(400, "Geçersiz hesap türü.");
+  if (b.role !== "teacher" && (await one("select 1 as x from classes where teacher=$1", [id]))) fail(400, "Bu öğretmenin sınıfları var. Önce onları silmesi gerekir.");
+  if (b.role !== "student") await q("delete from class_members where user_id=$1", [id]);
+  await q("update users set role=$1 where id=$2", [b.role, id]);
+  return {};
+});
+on("POST", "/api/role", async ({ u, b }) => {
+  mustUser(u);
+  if (u.role === "student" || !["teacher", "personal"].includes(b.role)) fail(403, "Öğrenci hesabının türünü yalnızca yönetici değiştirebilir.");
+  if (b.role === "personal" && (await one("select 1 as x from classes where teacher=$1", [u.id]))) fail(400, "Önce sınıflarını silmelisin.");
+  await q("update users set role=$1 where id=$2", [b.role, u.id]);
+  return {};
+});
+
+/* sınıflar ve ödevler */
+const mask = e => e.replace(/^(.{1,2})[^@]*/, "$1***");
+async function myClass(id, u) {
+  mustTeacher(u);
+  return (UUID.test(id) && (await one("select * from classes where id=$1 and teacher=$2", [id, u.id]))) || fail(404, "Sınıf bulunamadı.");
+}
+const className = b => str(b.name, 60) || fail(400, "Sınıfa bir ad ver.");
+async function join(c, student, byTeacher) {
+  const { n } = await one("select count(*)::int as n from class_members where class_id=$1", [c.id]);
+  if (n >= 200) fail(400, "Bir sınıfta en fazla 200 öğrenci olabilir.");
+  const row = await one("insert into class_members(class_id,user_id) values($1,$2) on conflict do nothing returning 1 as x", [c.id, student.id]);
+  if (row) await (byTeacher ? notify(student.id, `${byTeacher}, seni “${c.name}” sınıfına ekledi.`, "/odevlerim") : notify(c.teacher, `${student.name}, “${c.name}” sınıfına katıldı.`, "/sinif/" + c.id));
+  return !!row;
+}
+on("GET", "/api/classes", ({ u }) => q("select c.id,c.name,c.code,(select count(*)::int from class_members m where m.class_id=c.id) as students,(select count(*)::int from assignments s where s.class_id=c.id) as homework from classes c where teacher=$1 order by c.name", [mustTeacher(u).id]));
+on("POST", "/api/classes", async ({ u, b }) => {
+  mustTeacher(u);
+  const name = className(b), { n } = await one("select count(*)::int as n from classes where teacher=$1", [u.id]);
+  if (n >= 50) fail(400, "En fazla 50 sınıf kurabilirsin.");
+  const letters = "ABCDEFGHJKMNPQRSTUVWXYZ23456789", code = [...randomBytes(7)].map(x => letters[x % letters.length]).join("");
+  return one("insert into classes(teacher,name,code) values($1,$2,$3) returning id", [u.id, name, code]);
+});
+on("GET", "/api/classes/:id", async ({ u, id }) => {
+  const c = await myClass(id, u);
+  return { id: c.id, name: c.name, code: c.code,
+    members: (await q("select u.id,u.name,u.email from class_members m join users u on u.id=m.user_id where m.class_id=$1 order by u.name", [id])).map(m => ({ ...m, email: mask(m.email) })),
+    homework: await q("select s.id,s.activity_id,s.due,a.title,a.visibility from assignments s join activities a on a.id=s.activity_id where s.class_id=$1 order by s.created", [id]),
+    scores: await q("select t.user_id,t.activity_id,max(t.score)::int as score,min(t.finished) as finished from attempts t join assignments s on s.activity_id=t.activity_id and s.class_id=$1 join class_members m on m.user_id=t.user_id and m.class_id=$1 where t.finished is not null group by 1,2", [id]),
+    available: await q("select id,title from activities a where owner=$1 and visibility<>'draft' and not exists(select 1 from assignments s where s.class_id=$2 and s.activity_id=a.id) order by updated desc", [u.id, id]) };
+});
+on("PUT", "/api/classes/:id", async ({ u, b, id }) => { await myClass(id, u); await q("update classes set name=$1 where id=$2", [className(b), id]); return {}; });
+on("DELETE", "/api/classes/:id", async ({ u, id }) => { await myClass(id, u); await q("delete from classes where id=$1", [id]); return {}; });
+// Her satır bir ad ya da e-posta. Aynı adda birden çok öğrenci varsa öğretmen seçer.
+on("POST", "/api/classes/:id/members", async ({ u, b, id }) => {
+  const c = await myClass(id, u), out = { added: [], already: [], missing: [], choose: [] };
+  const put = async s => out[(await join(c, s, u.name)) ? "added" : "already"].push(s.name);
+  if (b.pick) {
+    const s = UUID.test(b.pick) && (await one("select id,name from users where id=$1 and role='student'", [b.pick]));
+    if (!s) fail(404, "Öğrenci bulunamadı.");
+    await put(s); return out;
+  }
+  for (const x of await q("select id,name from users where name_key is null")) await q("update users set name_key=$1 where id=$2", [norm(x.name), x.id]);
+  const lines = [...new Set((typeof b.lines === "string" ? b.lines : "").split(/[\n,;]+/).map(x => x.trim()).filter(Boolean))].slice(0, 60);
+  if (!lines.length) fail(400, "En az bir ad ya da e-posta yaz.");
+  for (const line of lines) {
+    const found = line.includes("@") ? await q("select id,name,email from users where role='student' and email=$1", [line.toLowerCase()]) : await q("select id,name,email from users where role='student' and name_key=$1 order by created limit 20", [norm(line)]);
+    if (!found.length) out.missing.push(line.slice(0, 80));
+    else if (found.length === 1) await put(found[0]);
+    else out.choose.push({ name: line.slice(0, 80), options: found.map(s => ({ id: s.id, email: mask(s.email) })) });
+  }
+  return out;
+});
+on("DELETE", "/api/classes/:id/members/:id", async ({ u, id, id2 }) => { await myClass(id, u); if (UUID.test(id2)) await q("delete from class_members where class_id=$1 and user_id=$2", [id, id2]); return {}; });
+on("POST", "/api/classes/:id/homework", async ({ u, b, id }) => {
+  const c = await myClass(id, u), a = await mine(str(b.activity, 40), u);
+  if (a.visibility === "draft") fail(400, "Taslak etkinlik ödev verilemez. Önce yayınla.");
+  const due = /^\d{4}-\d\d-\d\d$/.test(b.due) ? new Date(b.due + "T23:59:59+03:00") : null;
+  if (due && isNaN(due)) fail(400, "Geçerli bir tarih seç.");
+  const row = await one("insert into assignments(class_id,activity_id,due) values($1,$2,$3) on conflict do nothing returning id", [id, a.id, due ? due.toISOString() : null]);
+  if (!row) fail(409, "Bu etkinlik bu sınıfa zaten verilmiş.");
+  await q("insert into notifications(user_id,text,link) select user_id,$2,$3 from class_members where class_id=$1", [id, `Yeni ödev (${c.name}): ${a.title}`, "/odevlerim"]);
+  return row;
+});
+on("DELETE", "/api/classes/:id/homework/:id", async ({ u, id, id2 }) => { await myClass(id, u); if (UUID.test(id2)) await q("delete from assignments where id=$1 and class_id=$2", [id2, id]); return {}; });
+on("POST", "/api/join", async ({ u, b }) => {
+  if (mustUser(u).role !== "student") fail(403, "Sınıfa yalnızca öğrenci hesapları katılabilir.");
+  guard("kod:" + u.id);
+  const c = await one("select * from classes where code=$1", [str(b.code, 20).toUpperCase().replace(/\s/g, "")]);
+  if (!c) { missed("kod:" + u.id); fail(404, "Bu kodla bir sınıf bulunamadı."); }
+  return { name: c.name, joined: await join(c, u) };
+});
+on("POST", "/api/classes/:id/leave", async ({ u, id }) => { mustUser(u); if (UUID.test(id)) await q("delete from class_members where class_id=$1 and user_id=$2", [id, u.id]); return {}; });
+on("GET", "/api/homework", async ({ u }) => ({
+  classes: await q("select c.id,c.name,t.name as teacher from class_members m join classes c on c.id=m.class_id join users t on t.id=c.teacher where m.user_id=$1 order by c.name", [mustUser(u).id]),
+  items: await q(`select s.id,s.activity_id,s.due,a.title,jsonb_array_length(a.questions) as question_count,c.name as class_name,
+    (select max(score)::int from attempts t where t.activity_id=a.id and t.user_id=$1 and finished is not null) as score,
+    (select min(finished) from attempts t where t.activity_id=a.id and t.user_id=$1 and finished is not null) as finished
+    from assignments s join class_members m on m.class_id=s.class_id and m.user_id=$1 join classes c on c.id=s.class_id join activities a on a.id=s.activity_id
+    where a.visibility<>'draft' order by s.due nulls last,s.created desc`, [u.id])
+}));
 on("POST", "/api/admin/messages/:id", async ({ u, id }) => { mustAdmin(u); if (UUID.test(id)) await q("update messages set done=not done where id=$1", [id]); return {}; });
 
 on("POST", "/api/activities/:id/favorite", async ({ u, id }) => {
@@ -280,7 +388,7 @@ on("GET", "/api/my-results", ({ u }) => q("select t.id,t.activity_id,t.score,t.p
 const COLS = ["title", "description", "category", "video_type", "video_ref", "visibility", "allow_download", "no_seek", "questions"];
 const vals = a => COLS.map(c => (c === "questions" ? JSON.stringify(a[c]) : a[c]));
 on("POST", "/api/activities", async ({ u, b }) => {
-  const a = await cleanActivity(b, mustUser(u).id), id = randomBytes(6).toString("base64url");
+  const a = await cleanActivity(b, mustCreator(u).id), id = randomBytes(6).toString("base64url");
   await q(`insert into activities(id,owner,${COLS}) values($1,$2,${COLS.map((_, i) => "$" + (i + 3))})`, [id, u.id, ...vals(a)]);
   return { id };
 });
@@ -290,7 +398,7 @@ on("GET", "/api/activities/:id", async ({ u, id }) => {
     allow_download: a.allow_download, no_seek: a.no_seek, question_count: a.questions.length, owner, admin: !!u?.admin, questions: owner ? a.questions : undefined };
 });
 on("PUT", "/api/activities/:id", async ({ u, b, id }) => {
-  await mine(id, u);
+  mustCreator(u); await mine(id, u);
   const a = await cleanActivity(b, u.id);
   await q(`update activities set updated=now(),${COLS.map((c, i) => `${c}=$${i + 2}`)} where id=$1`, [id, ...vals(a)]);
   await dropUnusedVideos(u.id);
@@ -332,7 +440,8 @@ on("POST", "/api/attempts/:id/finish", async ({ u, id }) => {
   const first = await one("update attempts set finished=now(),points=$2,max_points=$3,score=$4 where id=$1 and finished is null returning 1 as x", [id, pts, max, score]);
   const o = first && (await one("select u.id,u.email,u.verified,u.notify_mail,a.title from activities a join users u on u.id=a.owner where a.id=$1", [t.activity_id]));
   if (o && o.id !== t.user_id) {
-    const text = `${t.name}, “${o.title}” etkinliğini bitirdi: ${score} puan.`, link = "/rapor/" + t.activity_id;
+    const cls = t.user_id ? await q("select c.name from class_members m join classes c on c.id=m.class_id where m.user_id=$1 and c.teacher=$2 order by c.name", [t.user_id, o.id]) : [];
+    const text = `${t.name}${cls.length ? ` (${cls.map(c => c.name).join(", ")})` : ""}, “${o.title}” etkinliğini bitirdi: ${score} puan.`, link = "/rapor/" + t.activity_id;
     await notify(o.id, text, link);
     if (o.verified && o.notify_mail) await mail(o.email, "Yeni sonuç geldi", text, link, "Raporu aç", 50);
   }
@@ -347,19 +456,20 @@ on("DELETE", "/api/attempts/:id", async ({ u, id }) => {
 });
 
 /* rapor ve indirmeler */
-const finishedOf = id => q("select * from attempts where activity_id=$1 and finished is not null order by finished desc", [id]);
+// classes: çözen kişi etkinlik sahibinin hangi sınıflarındaysa onların adları
+const finishedOf = id => q("select t.*,coalesce((select jsonb_agg(c.name order by c.name) from class_members m join classes c on c.id=m.class_id where m.user_id=t.user_id and c.teacher=a.owner),'[]'::jsonb) as classes from attempts t join activities a on a.id=t.activity_id where t.activity_id=$1 and t.finished is not null order by t.finished desc", [id]);
 on("GET", "/api/activities/:id/report", async ({ u, id }) => {
   const a = await mine(id, u), all = await finishedOf(id);
   const stats = a.questions.filter(x => x.type !== "note").map(x => {
     const got = all.filter(t => t.answers[x.id]);
     return { text: x.text, answered: got.length, right: got.filter(t => t.answers[x.id].ok).length };
   });
-  return { title: a.title, stats, attempts: all.map(t => ({ id: t.id, name: t.name, guest: !t.user_id, score: t.score, points: t.points, max_points: t.max_points, started: t.started, finished: t.finished, review: review(t) })) };
+  return { title: a.title, stats, attempts: all.map(t => ({ id: t.id, name: t.name, classes: t.classes, guest: !t.user_id, score: t.score, points: t.points, max_points: t.max_points, started: t.started, finished: t.finished, review: review(t) })) };
 });
 on("GET", "/api/activities/:id/results.csv", async ({ res, u, id }) => {
   const a = await mine(id, u), all = await finishedOf(id), qs = a.questions.filter(x => x.type !== "note");
-  const rows = [["Ad", "Üye mi", "Puan (100)", "Alınan", "Toplam", "Bitiş", ...qs.map((x, i) => `${i + 1}. ${x.text}`)]];
-  for (const t of all) rows.push([t.name, t.user_id ? "Evet" : "Misafir", t.score, t.points, t.max_points, new Date(t.finished).toLocaleString("tr-TR", { timeZone: "Europe/Istanbul" }), ...qs.map(x => (t.answers[x.id] ? (t.answers[x.id].ok ? "Doğru" : "Yanlış") : "-"))]);
+  const rows = [["Ad", "Sınıf", "Üye mi", "Puan (100)", "Alınan", "Toplam", "Bitiş", ...qs.map((x, i) => `${i + 1}. ${x.text}`)]];
+  for (const t of all) rows.push([t.name, t.classes.join(", "), t.user_id ? "Evet" : "Misafir", t.score, t.points, t.max_points, new Date(t.finished).toLocaleString("tr-TR", { timeZone: "Europe/Istanbul" }), ...qs.map(x => (t.answers[x.id] ? (t.answers[x.id].ok ? "Doğru" : "Yanlış") : "-"))]);
   res.writeHead(200, { "Content-Type": "text/csv; charset=utf-8", "Content-Disposition": fileName(a.title + " sonuçlar", "csv") });
   res.end("\uFEFF" + rows.map(r => r.map(cell).join(";")).join("\r\n"));
 });
@@ -376,7 +486,7 @@ on("GET", "/api/activities/:id/paper", async ({ u, id }) => {
 
 /* video dosyaları */
 on("PUT", "/api/videos", async ({ req, u }) => {
-  mustUser(u);
+  mustCreator(u);
   let name; try { name = str(decodeURIComponent(req.headers["x-file-name"] || ""), 150); } catch { name = ""; }
   const size = Number(req.headers["x-size"] || req.headers["content-length"]) || 0;
   if (size > MAX_VIDEO) fail(413, `Video en fazla ${MAX_VIDEO / CHUNK} MB olabilir.`);
@@ -457,7 +567,7 @@ export const server = http.createServer(async (req, res) => {
       const m = r.method === req.method && r.re.exec(url.pathname);
       if (!m) continue;
       const b = req.method === "POST" || (req.method === "PUT" && url.pathname !== "/api/videos") ? await readBody(req) : {};
-      const out = await r.fn({ req, res, url, b, id: m[1], u: await userOf(req) });
+      const out = await r.fn({ req, res, url, b, id: m[1], id2: m[2], u: await userOf(req) });
       if (!res.headersSent) json(200, out);
       return;
     }
